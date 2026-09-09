@@ -1,23 +1,11 @@
-﻿# Virtual Environment
-venv/
+﻿venv/
 .venv/
-ENV/
-
-# Python Cache & Databases
 __pycache__/
 *.py[cod]
-*.sqlite3
 *.db-journal
-
-# Node & Frontend Build
 node_modules/
 dist/
 build/
-.cache/
-.vite/
-
-# OS & Environment
 .DS_Store
-Thumbs.db
 .env
 .vscode/
