@@ -45,7 +45,9 @@ and stop storing embeddings entirely.
 
 import os
 import re
+import copy
 import csv
+import threading
 import io
 import json
 import html
@@ -59,7 +61,7 @@ import random
 import logging
 import datetime
 import functools
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 import cv2
 import numpy as np
@@ -917,6 +919,60 @@ def check_document_type(declared, ocr):
             "message": f"Could not confirm the document type. {why}"}
 
 
+# Reading a card is by far the slowest step (about half a minute on a free-tier
+# CPU), and the page checks the document at upload and again when the person
+# presses Run. The expensive analysis is therefore remembered for a while, keyed
+# by the picture itself. Only the DERIVED, already-masked result is kept - never
+# the raw text of the card - and nothing is written to disk.
+_DOC_ANALYSIS_CACHE = OrderedDict()
+_DOC_ANALYSIS_LOCK = threading.Lock()
+DOC_ANALYSIS_CACHE_SIZE = 16
+DOC_ANALYSIS_CACHE_TTL = 900            # seconds
+
+
+def _analyse_document_text(image):
+    """The expensive part: OCR, then everything derivable from the text for ALL
+    kinds of ID at once, so the result does not depend on which kind the person
+    chose. Returns a masked, text-free summary. Raises on OCR failure."""
+    raw_text = _ocr_text(image)
+    words = raw_text.split()
+    # Keep line breaks: joining lines would fuse unrelated numbers together.
+    lines = [" ".join(line.split()) for line in raw_text.upper().splitlines()]
+    scores, evidence = score_document_kinds(lines)
+
+    found, checksum_failed = {}, False
+    for kind, pattern in ID_PATTERNS.items():
+        match = next((m for m in map(pattern.search, lines) if m), None)
+        if match and kind == "AADHAAR" and not aadhaar_checksum_ok(match.group(0)):
+            checksum_failed = True
+        elif match:
+            found[kind] = mask_identifier(kind, match.group(0))
+    return {
+        "characters_read": len(" ".join(words)),
+        "words_read": len(words),
+        "scores": scores,
+        "evidence": evidence,
+        "ids": found,
+        "checksum_failed": checksum_failed,
+    }
+
+
+def _document_analysis(image):
+    key = hashlib.sha256(image.tobytes() + str(image.shape).encode()).hexdigest()
+    now = time.monotonic()
+    with _DOC_ANALYSIS_LOCK:
+        hit = _DOC_ANALYSIS_CACHE.get(key)
+        if hit and now - hit[0] < DOC_ANALYSIS_CACHE_TTL:
+            _DOC_ANALYSIS_CACHE.move_to_end(key)
+            return copy.deepcopy(hit[1])
+    analysis = _analyse_document_text(image)
+    with _DOC_ANALYSIS_LOCK:
+        _DOC_ANALYSIS_CACHE[key] = (now, analysis)
+        while len(_DOC_ANALYSIS_CACHE) > DOC_ANALYSIS_CACHE_SIZE:
+            _DOC_ANALYSIS_CACHE.popitem(last=False)
+    return copy.deepcopy(analysis)
+
+
 def extract_document_text(image, declared_type=None):
     """Run OCR, pull out an identifier, and return it MASKED."""
     result = {
@@ -944,44 +1000,33 @@ def extract_document_text(image, declared_type=None):
         return result
 
     try:
-        raw_text = _ocr_text(image)
+        analysis = _document_analysis(image)
     except Exception as exc:
         result["note"] = f"OCR failed: {exc}"
         return result
 
-    words = raw_text.split()
-    cleaned = " ".join(words)
-    # Keep line breaks: joining lines would fuse unrelated numbers together.
-    lines = [" ".join(line.split()) for line in raw_text.upper().splitlines()]
-
     result["ocr_available"] = True
-    result["characters_read"] = len(cleaned)
-    result["words_read"] = len(words)
+    result["characters_read"] = analysis["characters_read"]
+    result["words_read"] = analysis["words_read"]
     # Confidence proxy: how much legible text the engine actually recovered.
-    result["ocr_confidence"] = round(min(99.0, len(words) * 4.0), 2)
+    result["ocr_confidence"] = round(min(99.0, analysis["words_read"] * 4.0), 2)
+    result["document_type_scores"] = analysis["scores"]
+    result["document_type_evidence"] = analysis["evidence"]
 
-    scores, evidence = score_document_kinds(lines)
-    result["document_type_scores"] = scores
-    result["document_type_evidence"] = evidence
-
+    # The kind the person chose is looked for first.
     search_order = ([declared_type] if declared_type in ID_PATTERNS else []) + \
                    [k for k in ID_PATTERNS if k != declared_type]
     for kind in search_order:
-        match = next((m for m in map(ID_PATTERNS[kind].search, lines) if m), None)
-        if match and kind == "AADHAAR" and not aadhaar_checksum_ok(match.group(0)):
-            result["note"] = "Aadhaar number failed its checksum (misread or invalid)"
-            continue
-        if match:
+        if kind in analysis["ids"]:
             result["detected_id_type"] = kind
-            result["masked_id_number"] = mask_identifier(kind, match.group(0))
+            result["masked_id_number"] = analysis["ids"][kind]
             result["id_format_valid"] = True
             break
 
-    if result["id_format_valid"]:
-        result["note"] = ""
-    elif not result["note"]:
-        result["note"] = "No recognisable ID number format found in the document text"
-
+    if not result["id_format_valid"]:
+        result["note"] = ("Aadhaar number failed its checksum (misread or invalid)"
+                          if analysis["checksum_failed"]
+                          else "No recognisable ID number format found in the document text")
     return result
 
 

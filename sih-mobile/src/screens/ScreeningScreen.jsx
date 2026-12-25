@@ -158,7 +158,11 @@ const bannerStyle = (colour) => ({
 /** Tells the person, right after upload, what the system thinks the document is. */
 function DocCheckBanner({ check, onSwitch }) {
   if (check.state === 'checking') {
-    return <div style={bannerStyle('#F59E0B')}>Reading the document...</div>;
+    return (
+      <div style={bannerStyle('#F59E0B')}>
+        Reading the document... this can take up to a minute on the free server.
+      </div>
+    );
   }
   if (check.state === 'error') {
     return (

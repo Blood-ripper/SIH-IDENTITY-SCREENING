@@ -816,6 +816,50 @@ def test_verification_refuses_the_wrong_document_kind(client, faces):
     assert ok["decision"] != "REJECTED"
 
 
+def test_a_document_is_read_once_and_the_cache_keeps_no_raw_text(client, faces):
+    """The page checks at upload and again on Run; the slow OCR must not run twice
+    for the same picture, and what is remembered must be masked, not the card text."""
+    reset_database()
+    backend._DOC_ANALYSIS_CACHE.clear()
+    a = faces["personA.jpg"]
+    card = make_id_card(a, UID_1, title="UNIQUE IDENTIFICATION AUTHORITY")
+    calls = {"n": 0}
+    real = backend._ocr_text
+
+    def counting(image):
+        calls["n"] += 1
+        return real(image)
+
+    backend._ocr_text = counting
+    try:
+        def check(declared):
+            return client.post("/api/v1/document/check", json={
+                "document": {"type": declared, "file": b64(card)}}).get_json()
+        assert check("PASSPORT")["status"] == "mismatch"
+        assert check("AADHAAR")["status"] == "match"        # another choice, same picture
+        body = verify(client, card, a, "AADHAAR").get_json()
+        assert body["ocr_data"]["masked_id_number"] == "XXXX-XXXX-7058"
+        print(f"    OCR runs for 3 requests on one card: {calls['n']}")
+        assert calls["n"] == 1
+    finally:
+        backend._ocr_text = real
+
+    remembered = repr(list(backend._DOC_ANALYSIS_CACHE.values()))
+    assert "7058" in remembered and "9999" not in remembered and "4105" not in remembered
+    assert "RAVI" not in remembered and "UNIQUE" not in remembered     # no raw card text
+
+    # The cache is bounded: the oldest entries are dropped.
+    real_analyse = backend._analyse_document_text
+    backend._analyse_document_text = lambda image: {"marker": int(image[0, 0, 0])}
+    try:
+        for n in range(backend.DOC_ANALYSIS_CACHE_SIZE + 5):
+            backend._document_analysis(np.full((4, 4, 3), n, dtype=np.uint8))
+        assert len(backend._DOC_ANALYSIS_CACHE) == backend.DOC_ANALYSIS_CACHE_SIZE
+    finally:
+        backend._analyse_document_text = real_analyse
+        backend._DOC_ANALYSIS_CACHE.clear()
+
+
 def test_unconfirmed_document_type_is_never_auto_approved(client, faces):
     assert backend.evaluate_risk(95, 95, 95, [], [], True)[1] == "APPROVED"
     overall, decision, reason = backend.evaluate_risk(
@@ -921,6 +965,7 @@ TESTS = [
     test_pose_endpoint,
     test_document_check_catches_the_wrong_kind,
     test_verification_refuses_the_wrong_document_kind,
+    test_a_document_is_read_once_and_the_cache_keeps_no_raw_text,
     test_unconfirmed_document_type_is_never_auto_approved,
     test_small_face_warning,
     test_report_documents_the_verification_log,
