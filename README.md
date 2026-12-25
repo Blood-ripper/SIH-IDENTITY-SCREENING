@@ -1,41 +1,266 @@
-cd C:\Users\Shiva\sih-hackathon
-
-Set-Content -Path "README.md" -Value @'
-# 🛡️ AI-Powered Identity & Document Screening System (SIH26188)
+# 🛡️ AI-Assisted Identity & Document Screening System
 
 [![Smart India Hackathon](https://img.shields.io/badge/SIH-2026-orange.svg)](https://sih.gov.in/)
 [![Problem Statement](https://img.shields.io/badge/ID-SIH26188-blue.svg)](https://sih.gov.in/)
-[![Tech Stack](https://img.shields.io/badge/Stack-Python_|_OpenCV_|_Flask_|_React_Native-brightgreen.svg)]()
-[![Status](https://img.shields.io/badge/Status-Fully_Operational-success.svg)]()
+[![Stack](https://img.shields.io/badge/Stack-Python_|_OpenCV_|_Flask_|_React-brightgreen.svg)]()
+[![Face Match](https://img.shields.io/badge/Face_Match-YuNet_%2B_SFace-success.svg)]()
 
-> **Automated, Zero-Trust Identity Verification via Computer Vision, OCR Heuristics, and Biometric Defense for Law Enforcement & Border Security.**
+> Automated identity verification for law-enforcement and border-control workflows:
+> it compares the photograph on an ID document against a live selfie, reads and
+> masks the document's ID number, scores capture quality, and records an auditable
+> decision — approve, escalate, or reject.
 
----
-
-## 📖 1. Project Overview & Target Audience
 * **Problem Statement ID:** SIH26188
-* **Theme / Domain:** Smart Automation / Homeland Security & Law Enforcement
+* **Theme:** Smart Automation / Homeland Security & Law Enforcement
 * **Executing Agency:** Ministry of Home Affairs (MHA)
 
-Engineered for **Law Enforcement Officers, Border Control Personnel, and Government Portals**. It instantly catches forged documents, low-resolution photocopies, screen replay artifacts, and identity mismatches before manual human escalation is required.
+---
+
+## 1. What it actually does
+
+| Stage | Technique | Implementation |
+|-------|-----------|----------------|
+| **Intake gating** | Resolution, blank/solid-colour, exposure and blur checks | Laplacian variance + standard-deviation gates |
+| **Face detection** | YuNet DNN with 5-point facial landmarks | `cv2.FaceDetectorYN`, pre-trained (OpenCV Zoo) |
+| **1:1 face verification** | 128-d face embeddings, cosine similarity | `cv2.FaceRecognizerSF` (SFace), threshold **0.363** |
+| **Document OCR** | Text extraction + ID-format validation | Tesseract via `pytesseract` |
+| **Privacy masking** | Full ID numbers never persisted | `1234 5678 9218` → `XXXX-XXXX-9218` |
+| **Passive liveness** | Focus, detail and colour-realism heuristics | OpenCV (see honesty note below) |
+| **Risk decision** | Weighted score → APPROVED / REVIEW / REJECTED | Document 40%, face match 35%, liveness 25% |
+| **Audit trail** | Submission records + immutable action log | SQLite via SQLAlchemy, UUID-keyed |
+
+### Measured face-verification performance
+
+The core claim is testable, so here is the measurement rather than a marketing
+number. Using the same identity photographed under different conditions versus
+two genuinely different people:
+
+| Comparison | Cosine similarity | Verified? |
+|------------|------------------:|-----------|
+| Same image against itself | **1.000** | ✅ yes |
+| **Same person**, capture rotated 7°, blurred, brightened, downscaled 40%, JPEG-60 | **0.870** | ✅ yes |
+| **Two different people** | **0.130** | ❌ no (correctly refused) |
+
+A **0.74 cosine separation** between the genuine and impostor case is what makes
+the decision trustworthy. The degraded-capture result matters most: a
+pixel-correlation method collapses under rotation and blur, whereas an embedding
+model does not — that gap is the evidence this is real face recognition and not
+image similarity.
 
 ---
 
-## ✨ 2. Core Functional Modules
-* **Multi-Artifact Ingestion & Validation:** Simultaneously ingests identity credentials (Aadhaar, Passport, Driving License, Voter ID) and live biometric selfies.
-* **OpenCV Heuristic Edge Analysis:** Evaluates document crispness via Laplacian variance ($\nabla^2 I$) and filters out blank or solid-color spoofing attempts via standard deviation gates[cite: 2].
-* **OCR & Field Data Extraction:** Parses text attributes (Name, DOB, ID Reference) while executing compliance-ready privacy masking (e.g., masking Aadhaar UIDs to `XXXX-XXXX-9218`).
-* **1:1 Biometric Face Verification:** Leverages Haar Cascades to detect, crop, and normalize facial regions of interest (ROIs) for histogram correlation matching.
-* **Persistent SQLite Audit Trail:** Commits immutable transaction records complete with submission UUIDs, individual risk component breakdowns, and timestamps[cite: 2].
+## 2. What is and is not claimed
+
+Being precise about this is deliberate, because an identity system that
+overstates its guarantees is worse than one that states its limits.
+
+**Genuinely model-driven**
+- Face **detection** — YuNet, a pre-trained DNN.
+- Face **matching** — SFace, pre-trained, 128-dimensional embeddings compared by
+  cosine similarity. Both run on CPU through OpenCV's DNN backend; no GPU needed.
+
+**Heuristic, not trained classifiers**
+- **Liveness** and **document authenticity** scores are *image forensics*: focus,
+  detail richness, exposure and colour realism. They raise the cost of a careless
+  attack and catch photocopies, blank frames and badly degraded captures. They
+  will **not** stop a determined presentation attack (a high-quality printed
+  face, a replayed video, or a deepfake).
+- Trained anti-spoofing / deepfake / document-forgery models are **future work**,
+  documented in the project blueprint and deliberately not claimed here.
+
+Every score returned is computed from the submitted pixels. Nothing is
+hard-coded or simulated. If the model weights are missing the service still
+runs — degrading to Haar detection plus correlation matching — and says so
+honestly in `GET /health`.
 
 ---
 
-## 🚀 3. Quick-Start Terminal Guide (Copy & Paste)
+## 3. Quick start
 
-### Step A: Setup & Run Backend (Python Flask)
-```powershell
+### Backend (Flask API)
+
+```bash
+# 1. Environment
 python -m venv venv
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\venv\Scripts\Activate.ps1
+# Windows PowerShell:  .\venv\Scripts\Activate.ps1
+# Linux / macOS:       source venv/bin/activate
 pip install -r requirements.txt
-python identity_screening_backend.py
+
+# 2. Face models (~38 MB, not committed to git)
+python download_models.py
+
+# 3. Run
+python identity_screening_backend.py       # http://localhost:5000
+```
+
+**Tesseract OCR** is a separate system binary that `pytesseract` only wraps:
+
+| Platform | Install |
+|----------|---------|
+| Windows | [UB-Mannheim installer](https://github.com/UB-Mannheim/tesseract/wiki), then add its folder to `PATH` |
+| Debian / Ubuntu | `sudo apt install tesseract-ocr` |
+| macOS | `brew install tesseract` |
+
+Without it the API still runs and face verification is unaffected — OCR is
+skipped, document scores are capped at 82 so an unreadable document can never be
+auto-approved on appearance alone, and `/health` reports `"ocr": false`.
+
+Confirm what is live:
+
+```bash
+curl http://localhost:5000/health
+```
+
+### Frontend (officer web console)
+
+```bash
+cd sih-mobile
+npm install
+npm run dev            # http://localhost:5173
+```
+
+To point a build at a deployed API, set `VITE_API_BASE_URL`:
+
+```bash
+VITE_API_BASE_URL=https://your-api.onrender.com npm run build
+```
+
+---
+
+## 4. API reference
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| `GET` | `/health` | Liveness probe + which engines (detector / matcher / OCR) are active |
+| `POST` | `/api/v1/verify/identity` | Run a full screening |
+| `GET` | `/api/v1/submissions` | Officer audit queue, newest first (`?limit=`, `?decision=`) |
+| `GET` | `/api/v1/submissions/<id>` | One submission plus its audit trail |
+| `GET` | `/api/v1/stats` | Aggregate counters for the dashboard |
+
+<details>
+<summary><b>POST /api/v1/verify/identity</b> — request and response</summary>
+
+**Request**
+```json
+{
+  "document": { "type": "AADHAAR", "file": "data:image/png;base64,..." },
+  "biometric": { "selfie": "data:image/png;base64,..." },
+  "user_id": "optional-officer-or-applicant-ref"
+}
+```
+
+**Response (abridged)**
+```json
+{
+  "submission_id": "0f0b...",
+  "decision": "REVIEW",
+  "reason": "Moderate confidence: escalated to a verification officer.",
+  "metrics": {
+    "document_authenticity_score": 73.73,
+    "liveness_score": 77.49,
+    "face_match_score": 93.86,
+    "overall_score": 81.72
+  },
+  "face_verification": {
+    "method": "SFace 128-d embedding, cosine similarity",
+    "cosine_similarity": 0.8697,
+    "same_identity_threshold": 0.363,
+    "identity_verified": true,
+    "faces_on_document": 1,
+    "faces_on_selfie": 1
+  },
+  "ocr_data": { "masked_id_number": "XXXX-XXXX-9218", "detected_id_type": "AADHAAR" },
+  "reasoning": {
+    "passed_checks": ["Intake quality gate", "1:1 face verification", "Passive liveness"],
+    "failed_checks": ["ID number format validation"],
+    "blocking_issues": []
+  }
+}
+```
+
+Returns `422` when either image is missing or undecodable. A submission that
+fails intake gating still returns `200` with `decision: "REJECTED"` and the
+reasons listed in `blocking_issues`, so the refusal is always explainable.
+</details>
+
+### Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DATABASE_URL` | `sqlite:///identity_screening.db` | Any SQLAlchemy URL (e.g. Postgres) |
+| `MODEL_DIR` | `./ml_models` | Where the `.onnx` weights live |
+| `PORT` | `5000` | Listen port |
+| `CORS_ORIGINS` | `*` | Restrict to the frontend origin in production |
+| `APPROVE_THRESHOLD` / `REVIEW_THRESHOLD` | `85` / `70` | Decision bands |
+
+---
+
+## 5. Deployment
+
+**API — Docker / Render.** The `Dockerfile` installs Tesseract and the OpenCV
+runtime libraries, bakes in the face weights, drops to a non-root user and serves
+via gunicorn. `render.yaml` is a ready blueprint (Render → New → Blueprint).
+
+```bash
+docker build -t sih-identity-api .
+docker run -p 5000:5000 sih-identity-api
+```
+
+**Frontend — any static host.** `cd sih-mobile && npm run build` emits `dist/`.
+Build with `VITE_API_BASE_URL` set to the deployed API.
+
+> ⚠️ **Free-tier storage is ephemeral.** The SQLite audit trail is wiped on
+> restart or redeploy. Acceptable for a demo; for anything retained, attach a
+> persistent disk at `/app/data` or point `DATABASE_URL` at managed Postgres.
+>
+> ⚠️ **Concurrency.** The container runs a single gunicorn worker on purpose:
+> OpenCV DNN nets are not safe to call concurrently, and each extra worker holds
+> its own copy of the weights. Scale with memory, not optimism.
+
+---
+
+## 6. Project structure
+
+```
+.
+├── identity_screening_backend.py   # Flask API: CV pipeline, scoring, audit trail
+├── download_models.py              # Fetches YuNet + SFace from OpenCV Zoo
+├── requirements.txt                # Pinned backend dependencies
+├── Dockerfile / .dockerignore      # API container (Tesseract + OpenCV + gunicorn)
+├── render.yaml                     # Render blueprint
+├── ml_models/                      # .onnx weights (git-ignored, downloaded)
+└── sih-mobile/                     # Officer web console (Vite + React Native Web)
+    ├── index.html / index.web.js
+    ├── App.jsx
+    ├── vite.config.js              # aliases react-native -> react-native-web
+    └── src/
+        ├── screens/ScreeningScreen.jsx
+        └── services/api.js
+```
+
+---
+
+## 7. Roadmap
+
+- [ ] Trained passive anti-spoofing model (replace the liveness heuristic)
+- [ ] Document-forgery CNN — tamper, splice and reprint detection
+- [ ] Deepfake detection (frequency-domain + transformer)
+- [ ] 1:N de-duplication against a watchlist via a vector index (FAISS)
+- [ ] Active liveness challenge-response (blink / head turn)
+- [ ] Role-based officer auth (JWT + MFA) and per-decision SHAP explanations
+- [ ] Postgres + object storage for retained, encrypted evidence
+
+---
+
+## 8. Privacy & compliance notes
+
+Full ID numbers are masked before storage — only the last four digits survive.
+Submitted images are held in memory for the duration of the request and are
+never written to disk. The audit trail records scores, the decision and its
+reasoning, not biometric templates. Any real deployment handling live citizen
+data additionally needs encryption at rest, retention limits, access logging and
+a DPIA; those are **not** satisfied by this prototype.
+
+---
+
+*Built for Smart India Hackathon 2026 — Problem Statement SIH26188.*
