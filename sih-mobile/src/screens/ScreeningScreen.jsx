@@ -14,7 +14,8 @@ import {
   listSubmissions,
   getStats,
   submitDecision,
-  apiBaseUrl,
+  getApiBaseUrl,
+  setApiBaseUrl,
 } from '../services/api';
 
 const DOC_TYPES = ['PASSPORT', 'AADHAAR', 'DRIVING_LICENSE', 'VOTER_ID'];
@@ -48,6 +49,11 @@ export default function ScreeningScreen() {
   const [serverStatus, setServerStatus] = useState('CHECKING');
   const [capabilities, setCapabilities] = useState(null);
 
+  // Which backend the page talks to. Editable on the live site and saved in the
+  // browser, so one deployed build can be pointed at any API without rebuilding.
+  const [apiUrl, setApiUrl] = useState(getApiBaseUrl());
+  const [apiUrlDraft, setApiUrlDraft] = useState(getApiBaseUrl());
+
   const [docType, setDocType] = useState('PASSPORT');
   const [docBase64, setDocBase64] = useState(null);
   const [selfieBase64, setSelfieBase64] = useState(null);
@@ -67,22 +73,31 @@ export default function ScreeningScreen() {
   const [notes, setNotes] = useState('');
   const [deciding, setDeciding] = useState(null);
 
+  const probeBackend = useCallback(async () => {
+    setServerStatus('CHECKING');
+    setCapabilities(null);
+    try {
+      const health = await checkHealth();
+      setServerStatus(health.status === 'healthy' ? 'ONLINE' : 'UNAVAILABLE');
+      setCapabilities(health.capabilities || null);
+    } catch {
+      setServerStatus('OFFLINE');
+    }
+  }, [apiUrl]);
+
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const health = await checkHealth();
-        if (cancelled) return;
-        setServerStatus(health.status === 'healthy' ? 'ONLINE' : 'UNAVAILABLE');
-        setCapabilities(health.capabilities || null);
-      } catch {
-        if (!cancelled) setServerStatus('OFFLINE');
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    probeBackend();
+  }, [probeBackend]);
+
+  const applyApiUrl = () => {
+    const applied = setApiBaseUrl(apiUrlDraft);
+    setApiUrlDraft(applied);
+    setApiUrl(applied);          // triggers probeBackend via its dependency
+    setResult(null);
+    setSubmissions([]);
+    setStats(null);
+    setAuditError(null);
+  };
 
   const loadAudit = useCallback(async () => {
     setAuditLoading(true);
@@ -204,11 +219,32 @@ export default function ScreeningScreen() {
           )}
         </View>
 
+        <View style={styles.apiUrlRow}>
+          <Text style={styles.apiUrlLabel}>Backend API</Text>
+          <TextInput
+            style={styles.apiUrlInput}
+            value={apiUrlDraft}
+            onChangeText={setApiUrlDraft}
+            onSubmitEditing={applyApiUrl}
+            placeholder="https://your-api.onrender.com"
+            accessibilityLabel="Backend API URL"
+            placeholderTextColor="#64748B"
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <TouchableOpacity
+            style={[styles.apiUrlButton, apiUrlDraft.trim() === apiUrl && styles.apiUrlButtonMuted]}
+            onPress={applyApiUrl}
+          >
+            <Text style={styles.apiUrlButtonText}>Connect</Text>
+          </TouchableOpacity>
+        </View>
+
         {serverStatus === 'OFFLINE' && (
           <Text style={styles.offlineHint}>
-            Cannot reach the backend at {apiBaseUrl}. Start it with{' '}
-            <Text style={styles.mono}>python identity_screening_backend.py</Text>, or set
-            VITE_API_BASE_URL to the deployed API.
+            Cannot reach the backend at {apiUrl}. Paste your deployed API URL above and press
+            Connect, or run <Text style={styles.mono}>python identity_screening_backend.py</Text>{' '}
+            locally.
           </Text>
         )}
         {capabilities && !capabilities.ocr && (
@@ -632,6 +668,12 @@ const styles = StyleSheet.create({
   badgeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
   badge: { backgroundColor: '#162544', borderWidth: 1, borderColor: '#253966', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
   badgeText: { color: '#38BDF8', fontSize: 10, fontWeight: 'bold' },
+  apiUrlRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  apiUrlLabel: { color: '#94A3B8', fontSize: 10, fontWeight: 'bold', letterSpacing: 0.5 },
+  apiUrlInput: { flex: 1, minWidth: 180, backgroundColor: '#0B132B', color: '#F8FAFC', borderWidth: 1, borderColor: '#253966', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, fontSize: 11, fontFamily: 'monospace' },
+  apiUrlButton: { backgroundColor: '#38BDF8', borderRadius: 6, paddingHorizontal: 12, paddingVertical: 7 },
+  apiUrlButtonMuted: { backgroundColor: '#253966' },
+  apiUrlButtonText: { color: '#070E1E', fontSize: 11, fontWeight: 'bold' },
   offlineHint: { color: '#EF4444', fontSize: 11, marginTop: 10, lineHeight: 16 },
   warnHint: { color: '#F59E0B', fontSize: 11, marginTop: 10, lineHeight: 16 },
   mono: { fontFamily: 'monospace' },

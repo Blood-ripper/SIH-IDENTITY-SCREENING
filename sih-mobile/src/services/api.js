@@ -1,19 +1,51 @@
 ﻿import axios from 'axios';
 
 /**
- * Backend base URL.
+ * Backend base URL, resolved in priority order:
  *
- * Set VITE_API_BASE_URL at build time to point the deployed frontend at the
- * deployed backend (e.g. https://sih-identity-api.onrender.com). When it is
- * not set we fall back to a local backend, which is what `npm run dev` wants.
+ *   1. A value saved in the browser (set on the live page via the API-URL box).
+ *      This lets one deployed build point at any backend without rebuilding.
+ *   2. VITE_API_BASE_URL, inlined at build time.
+ *   3. http://127.0.0.1:5000, which is what `npm run dev` expects.
  */
-const API_BASE_URL =
+const STORAGE_KEY = 'sih.apiBaseUrl';
+const BUILD_DEFAULT =
   import.meta.env?.VITE_API_BASE_URL?.replace(/\/+$/, '') || 'http://127.0.0.1:5000';
 
-export const apiBaseUrl = API_BASE_URL;
+const clean = (url) => (url || '').trim().replace(/\/+$/, '');
+
+function readStored() {
+  try {
+    return clean(window.localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return '';
+  }
+}
+
+export function getApiBaseUrl() {
+  return readStored() || BUILD_DEFAULT;
+}
+
+/** Persist (or clear, when passed empty) the API URL and apply it immediately. */
+export function setApiBaseUrl(url) {
+  const value = clean(url);
+  try {
+    if (value) {
+      window.localStorage.setItem(STORAGE_KEY, value);
+    } else {
+      window.localStorage.removeItem(STORAGE_KEY);
+    }
+  } catch {
+    /* storage unavailable (private mode) - fall back to this session only */
+  }
+  apiClient.defaults.baseURL = getApiBaseUrl();
+  return getApiBaseUrl();
+}
+
+export const buildDefaultBaseUrl = BUILD_DEFAULT;
 
 const apiClient = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: getApiBaseUrl(),
   // Face embedding + OCR on a cold-started free-tier instance can take a while.
   timeout: 60000,
   headers: { 'Content-Type': 'application/json' },
