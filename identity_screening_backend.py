@@ -1503,7 +1503,7 @@ def health_check():
     return jsonify({
         "status": "healthy",
         "service": "identity-screening-api",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "timestamp": datetime.datetime.utcnow().isoformat(),
         "capabilities": {
             "face_detector": "yunet" if _YUNET is not None else (
@@ -2107,7 +2107,7 @@ def _report_data(db):
     reasons = [(r.decision_reason or "") for r in rows]
     return {
         "generated_at_utc": datetime.datetime.utcnow().isoformat(timespec="seconds"),
-        "service_version": "3.0.0",
+        "service_version": "3.1.0",
         "storage": ("SQLite file (lost when a free-tier host restarts or redeploys)"
                     if DATABASE_URL.startswith("sqlite") else "External database"),
         "period_start": rows[0].created_at.isoformat(timespec="seconds") if rows and rows[0].created_at else None,
