@@ -34,3 +34,6 @@ Thumbs.db
 *_backup.py
 *_backup.db
 *.bak
+
+# Sample photographs downloaded by the test suite
+tests/fixtures/

@@ -23,26 +23,28 @@
 | **Intake gating** | Resolution, blank/solid-colour, exposure and blur checks | Laplacian variance + standard-deviation gates |
 | **Face detection** | YuNet DNN with 5-point facial landmarks | `cv2.FaceDetectorYN`, pre-trained (OpenCV Zoo) |
 | **1:1 face verification** | 128-d face embeddings, cosine similarity | `cv2.FaceRecognizerSF` (SFace), threshold **0.363** |
-| **Document OCR** | Text extraction + ID-format validation | Tesseract via `pytesseract` |
+| **1:N de-duplication** | The face is searched against earlier verified submissions | Same face + different number of the same ID type → REJECTED |
+| **Document OCR** | Text extraction, ID-format and Aadhaar checksum validation | Tesseract via `pytesseract` |
 | **Privacy masking** | Full ID numbers never persisted | `1234 5678 9218` → `XXXX-XXXX-9218` |
 | **Passive liveness** | Focus, detail and colour-realism heuristics | OpenCV (see honesty note below) |
 | **Risk decision** | Weighted score → APPROVED / REVIEW / REJECTED | Document 40%, face match 35%, liveness 25% |
-| **Audit trail** | Submission records + immutable action log | SQLite via SQLAlchemy, UUID-keyed |
+| **Officer review** | Officer approves or rejects; the automated result is kept | API-key protected endpoint |
+| **Audit trail** | Submission records + append-only action log | SQLite via SQLAlchemy, UUID-keyed |
 
-### Measured face-verification performance
+### Face-verification check
 
-The core claim is testable, so here is the measurement rather than a marketing
-number. Using the same identity photographed under different conditions versus
-two genuinely different people:
+Reproduced by `tests/test_backend.py` on two sample photographs. This is a sanity
+check on two people, **not** an accuracy figure: false-accept and false-reject
+rates still need measuring on a proper dataset.
 
 | Comparison | Cosine similarity | Verified? |
 |------------|------------------:|-----------|
 | Same image against itself | **1.000** | ✅ yes |
-| **Same person**, capture rotated 7°, blurred, brightened, downscaled 40%, JPEG-60 | **0.870** | ✅ yes |
+| **Same person**, capture rotated 7°, blurred, brightened, downscaled 40%, JPEG-60 | **0.831** | ✅ yes |
 | **Two different people** | **0.130** | ❌ no (correctly refused) |
 
-A **0.74 cosine separation** between the genuine and impostor case is what makes
-the decision trustworthy. The degraded-capture result matters most: a
+A **0.70 cosine separation** between the genuine and impostor case is wide
+compared with the 0.363 threshold. The degraded-capture result matters most: a
 pixel-correlation method collapses under rotation and blur, whereas an embedding
 model does not — that gap is the evidence this is real face recognition and not
 image similarity.
@@ -135,6 +137,7 @@ VITE_API_BASE_URL=https://your-api.onrender.com npm run build
 | `POST` | `/api/v1/verify/identity` | Run a full screening |
 | `GET` | `/api/v1/submissions` | Officer audit queue, newest first (`?limit=`, `?decision=`) |
 | `GET` | `/api/v1/submissions/<id>` | One submission plus its audit trail |
+| `POST` | `/api/v1/submissions/<id>/decision` | Officer ruling: `{officer_id, decision, notes}`, needs `X-API-Key` |
 | `GET` | `/api/v1/stats` | Aggregate counters for the dashboard |
 
 <details>
@@ -192,6 +195,21 @@ reasons listed in `blocking_issues`, so the refusal is always explainable.
 | `PORT` | `5000` | Listen port |
 | `CORS_ORIGINS` | `*` | Restrict to the frontend origin in production |
 | `APPROVE_THRESHOLD` / `REVIEW_THRESHOLD` | `85` / `70` | Decision bands |
+| `OFFICER_API_KEY` | unset | Enables officer rulings; once set, all `/submissions` and `/stats` calls need it |
+| `PROTECT_READ_ENDPOINTS` | `false` | Refuse reads when no key is configured |
+| `ENABLE_DEDUP` | `true` | `false` stops storing face embeddings |
+| `MAX_CONTENT_MB` | `12` | Largest accepted request |
+| `VERIFY_RATE_LIMIT_PER_MIN` / `READ_RATE_LIMIT_PER_MIN` | `20` / `120` | Per-IP limits |
+| `TRUSTED_PROXY_HOPS` | `0` | Proxies that append to `X-Forwarded-For`. At `0` behind a proxy, all clients share one limit |
+
+> **Without `OFFICER_API_KEY`, anyone who can reach the API can read the audit log.**
+
+### Tests
+
+```bash
+python tests/test_backend.py               # everything
+python tests/test_backend.py --shard 1/4   # one quarter, to run in parallel
+```
 
 ---
 
@@ -227,6 +245,7 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 ├── download_models.py              # Fetches YuNet + SFace from OpenCV Zoo
 ├── requirements.txt                # Pinned backend dependencies
 ├── Dockerfile / .dockerignore      # API container (Tesseract + OpenCV + gunicorn)
+├── tests/test_backend.py           # End-to-end test suite
 ├── render.yaml                     # Render blueprint
 ├── ml_models/                      # .onnx weights (git-ignored, downloaded)
 └── sih-mobile/                     # Officer web console (Vite + React Native Web)
@@ -245,7 +264,8 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 - [ ] Trained passive anti-spoofing model (replace the liveness heuristic)
 - [ ] Document-forgery CNN — tamper, splice and reprint detection
 - [ ] Deepfake detection (frequency-domain + transformer)
-- [ ] 1:N de-duplication against a watchlist via a vector index (FAISS)
+- [ ] Vector index (FAISS) for de-duplication; it currently scans the latest 5,000 records
+- [ ] Officer approve / reject buttons in the web console (API only today)
 - [ ] Active liveness challenge-response (blink / head turn)
 - [ ] Role-based officer auth (JWT + MFA) and per-decision SHAP explanations
 - [ ] Postgres + object storage for retained, encrypted evidence
@@ -256,8 +276,8 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 
 Full ID numbers are masked before storage — only the last four digits survive.
 Submitted images are held in memory for the duration of the request and are
-never written to disk. The audit trail records scores, the decision and its
-reasoning, not biometric templates. Any real deployment handling live citizen
+never written to disk. **A 128-number face embedding is stored per submission**
+for de-duplication. That is biometric data; `ENABLE_DEDUP=false` turns it off. Any real deployment handling live citizen
 data additionally needs encryption at rest, retention limits, access logging and
 a DPIA; those are **not** satisfied by this prototype.
 

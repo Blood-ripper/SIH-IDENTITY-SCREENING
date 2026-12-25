@@ -7,10 +7,13 @@ Flask backend performing automated identity screening:
   * YuNet DNN face detection on BOTH the ID document and the live selfie
   * 1:1 face verification via SFace 128-d embeddings + cosine similarity
     (official same-identity threshold 0.363), on landmark-aligned crops
+  * 1:N de-duplication - the new face is searched against every face seen
+    before, to catch one person applying under several identities
   * OCR field extraction with privacy masking (Aadhaar/Passport/DL/Voter ID)
   * Heuristic passive-liveness assessment
   * Weighted risk scoring -> APPROVED / REVIEW / REJECTED
-  * Persistent SQLite audit trail (submissions + immutable audit log)
+  * Officer review workflow with an immutable audit trail
+  * API-key protection, request-size limits and per-IP rate limiting
 
 WHAT IS AND IS NOT CLAIMED
 --------------------------
@@ -26,22 +29,36 @@ anti-spoofing and deepfake models are tracked as future work in the project
 blueprint and are deliberately not claimed here.
 
 If the .onnx model files are missing the service still runs, degrading to
-Haar detection plus correlation-based matching, and says so in /health.
+Haar detection plus correlation-based matching (and disabling 1:N
+de-duplication, which needs embeddings), and says so in /health.
+
+PRIVACY NOTE
+------------
+De-duplication requires persisting a 128-d face embedding per submission.
+That is biometric data. It is not an image and cannot be viewed, but it is
+still a biometric template: set ENABLE_DEDUP=false to switch the feature off
+and stop storing embeddings entirely.
 """
 
 import os
 import re
+import hmac
+import time
 import uuid
 import base64
+import logging
 import datetime
+import functools
+from collections import defaultdict, deque
 
 import cv2
 import numpy as np
 from PIL import Image
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from sqlalchemy import (
-    create_engine, Column, String, Float, DateTime, Text, Integer, inspect, text,
+    create_engine, Column, String, Float, DateTime, Text, Integer, LargeBinary,
+    inspect, or_, text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -57,6 +74,13 @@ except Exception:                                        # pragma: no cover
 # Configuration
 # --------------------------------------------------------------------------
 
+def _env_flag(name, default=True):
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///identity_screening.db")
 APPEAL_BASE_URL = os.getenv("APPEAL_BASE_URL", "https://identity.screening.gov/appeal")
 
@@ -69,8 +93,29 @@ MIN_DOC_DIMENSION = 200     # px - documents below this are unusable
 MIN_FACE_DIMENSION = 100    # px - selfies below this are unusable
 MIN_STD_DEV = 15.0          # below this the image is blank / solid colour
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False}
-                       if DATABASE_URL.startswith("sqlite") else {})
+# Security
+MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_MB", "12")) * 1024 * 1024
+OFFICER_API_KEY = os.getenv("OFFICER_API_KEY", "").strip()
+PROTECT_READS = _env_flag("PROTECT_READ_ENDPOINTS", False)
+VERIFY_RATE_LIMIT = int(os.getenv("VERIFY_RATE_LIMIT_PER_MIN", "20"))
+TRUSTED_PROXY_HOPS = int(os.getenv("TRUSTED_PROXY_HOPS", "0"))
+READ_RATE_LIMIT = int(os.getenv("READ_RATE_LIMIT_PER_MIN", "120"))
+
+# De-duplication
+ENABLE_DEDUP = _env_flag("ENABLE_DEDUP", True)
+DEDUP_THRESHOLD = float(os.getenv("DEDUP_THRESHOLD", "0.363"))
+DEDUP_SCAN_LIMIT = int(os.getenv("DEDUP_SCAN_LIMIT", "5000"))
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)-7s [%(name)s] %(message)s",
+)
+log = logging.getLogger("identity-screening")
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -79,10 +124,6 @@ _FACE_CASCADE = cv2.CascadeClassifier(
 )
 
 # --- Deep face models (OpenCV Zoo, run on CPU via OpenCV's DNN backend) ----
-# YuNet  : face detection with 5-point landmarks
-# SFace  : 128-d face embeddings compared by cosine similarity
-# Both are optional: if the .onnx files are absent the service degrades to the
-# Haar + classical-correlation path instead of failing.
 MODEL_DIR = os.getenv(
     "MODEL_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "ml_models"),
@@ -90,23 +131,34 @@ MODEL_DIR = os.getenv(
 YUNET_PATH = os.path.join(MODEL_DIR, "face_detection_yunet_2023mar.onnx")
 SFACE_PATH = os.path.join(MODEL_DIR, "face_recognition_sface_2021dec.onnx")
 
+# Measured on the test images: real faces score >= 0.847 even when blurred and
+# downscaled, spurious boxes <= 0.514.
+YUNET_SCORE_THRESHOLD = float(os.getenv("YUNET_SCORE_THRESHOLD", "0.70"))
+
 # Official SFace decision threshold for cosine similarity (same identity).
 SFACE_COSINE_THRESHOLD = 0.363
+FACE_VERIFIED_SCORE = 70.0      # _cosine_to_score(SFACE_COSINE_THRESHOLD)
 
 _YUNET = None
 _SFACE = None
 
 try:
     if os.path.exists(YUNET_PATH):
-        _YUNET = cv2.FaceDetectorYN.create(YUNET_PATH, "", (320, 320), 0.85, 0.3, 5000)
-except Exception:                                        # pragma: no cover
+        _YUNET = cv2.FaceDetectorYN.create(YUNET_PATH, "", (320, 320), YUNET_SCORE_THRESHOLD, 0.3, 5000)
+        log.info("YuNet face detector loaded")
+except Exception as exc:                                 # pragma: no cover
+    log.warning("YuNet unavailable: %s", exc)
     _YUNET = None
 
 try:
     if os.path.exists(SFACE_PATH):
         _SFACE = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
-except Exception:                                        # pragma: no cover
+        log.info("SFace recogniser loaded")
+except Exception as exc:                                 # pragma: no cover
+    log.warning("SFace unavailable: %s", exc)
     _SFACE = None
+
+DEDUP_ACTIVE = ENABLE_DEDUP and _SFACE is not None
 
 
 # --------------------------------------------------------------------------
@@ -127,13 +179,25 @@ class VerificationSubmission(Base):
     decision = Column(String(20), nullable=False)
     decision_reason = Column(Text, nullable=True)
     masked_id_number = Column(String(64), nullable=True)
+    detected_id_type = Column(String(50), nullable=True)
     faces_detected_document = Column(Integer, nullable=True)
     faces_detected_selfie = Column(Integer, nullable=True)
     appeal_url = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
-    def as_dict(self):
-        return {
+    # 1:N de-duplication
+    face_embedding = Column(LargeBinary, nullable=True)       # float32[128]
+    duplicate_of = Column(String(36), nullable=True)          # earlier submission id
+    duplicate_similarity = Column(Float, nullable=True)
+
+    # Officer review workflow
+    final_decision = Column(String(20), nullable=True)        # officer override
+    reviewed_by = Column(String(64), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    review_notes = Column(Text, nullable=True)
+
+    def as_dict(self, include_embedding=False):
+        data = {
             "id": self.id,
             "user_id": self.user_id,
             "document_type": self.document_type,
@@ -145,11 +209,24 @@ class VerificationSubmission(Base):
             "decision": self.decision,
             "decision_reason": self.decision_reason,
             "masked_id_number": self.masked_id_number,
+            "detected_id_type": self.detected_id_type,
             "faces_detected_document": self.faces_detected_document,
             "faces_detected_selfie": self.faces_detected_selfie,
             "appeal_url": self.appeal_url,
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "duplicate_of": self.duplicate_of,
+            "duplicate_similarity": self.duplicate_similarity,
+            "final_decision": self.final_decision,
+            "effective_decision": self.final_decision or self.decision,
+            "reviewed_by": self.reviewed_by,
+            "reviewed_at": self.reviewed_at.isoformat() if self.reviewed_at else None,
+            "review_notes": self.review_notes,
+            "review_state": "REVIEWED" if self.final_decision else (
+                "AWAITING_REVIEW" if self.decision == "REVIEW" else "AUTO_CLOSED"),
         }
+        if include_embedding:
+            data["has_face_embedding"] = self.face_embedding is not None
+        return data
 
 
 class AuditLog(Base):
@@ -159,6 +236,8 @@ class AuditLog(Base):
     submission_id = Column(String(36), nullable=False)
     action = Column(String(100), nullable=False)
     status = Column(String(50), nullable=False)
+    actor = Column(String(64), nullable=True)
+    detail = Column(Text, nullable=True)
     timestamp = Column(DateTime, default=datetime.datetime.utcnow)
 
     def as_dict(self):
@@ -167,39 +246,167 @@ class AuditLog(Base):
             "submission_id": self.submission_id,
             "action": self.action,
             "status": self.status,
+            "actor": self.actor,
+            "detail": self.detail,
             "timestamp": self.timestamp.isoformat() if self.timestamp else None,
         }
 
 
 def _ensure_schema():
-    """Create tables, and additively migrate older databases that pre-date the
-    face-match columns (SQLite will not alter schemas on its own)."""
+    """Create tables, and additively migrate older databases (SQLite will not
+    alter schemas on its own)."""
     Base.metadata.create_all(bind=engine)
-
     inspector = inspect(engine)
-    if "verification_submissions" not in inspector.get_table_names():
-        return
+    tables = inspector.get_table_names()
 
-    existing = {c["name"] for c in inspector.get_columns("verification_submissions")}
     additions = {
-        "face_match_score": "FLOAT",
-        "ocr_confidence": "FLOAT",
-        "masked_id_number": "VARCHAR(64)",
-        "faces_detected_document": "INTEGER",
-        "faces_detected_selfie": "INTEGER",
+        "verification_submissions": {
+            "face_match_score": "FLOAT",
+            "ocr_confidence": "FLOAT",
+            "masked_id_number": "VARCHAR(64)",
+            "detected_id_type": "VARCHAR(50)",
+            "faces_detected_document": "INTEGER",
+            "faces_detected_selfie": "INTEGER",
+            "face_embedding": "BLOB",
+            "duplicate_of": "VARCHAR(36)",
+            "duplicate_similarity": "FLOAT",
+            "final_decision": "VARCHAR(20)",
+            "reviewed_by": "VARCHAR(64)",
+            "reviewed_at": "DATETIME",
+            "review_notes": "TEXT",
+        },
+        "audit_logs": {
+            "actor": "VARCHAR(64)",
+            "detail": "TEXT",
+        },
     }
+
     with engine.begin() as conn:
-        for column, sql_type in additions.items():
-            if column not in existing:
-                conn.execute(text(
-                    f"ALTER TABLE verification_submissions ADD COLUMN {column} {sql_type}"
-                ))
+        for table, columns in additions.items():
+            if table not in tables:
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table)}
+            for column, sql_type in columns.items():
+                if column not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+                    log.info("migrated: added %s.%s", table, column)
 
 
 _ensure_schema()
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 CORS(app, resources={r"/*": {"origins": os.getenv("CORS_ORIGINS", "*")}})
+
+
+# --------------------------------------------------------------------------
+# Security: rate limiting + API key
+# --------------------------------------------------------------------------
+
+_rate_buckets = defaultdict(deque)
+_RATE_BUCKET_CAP = 10_000
+
+
+def _client_ip():
+    """X-Forwarded-For can be forged by the caller, so it is ignored unless
+    TRUSTED_PROXY_HOPS says how many proxies append to it; the address is then
+    counted from the right, where the trusted entries are."""
+    if TRUSTED_PROXY_HOPS > 0:
+        hops = [h.strip() for h in
+                request.headers.get("X-Forwarded-For", "").split(",") if h.strip()]
+        if len(hops) >= TRUSTED_PROXY_HOPS:
+            return hops[-TRUSTED_PROXY_HOPS]
+    return request.remote_addr or "unknown"
+
+
+def _rate_limit_ok(bucket_key, max_per_minute):
+    """Fixed-memory sliding window. Single-worker deployment, so in-process
+    state is authoritative; behind multiple workers use a shared store."""
+    now = time.monotonic()
+    window = 60.0
+    queue = _rate_buckets[bucket_key]
+    while queue and queue[0] <= now - window:
+        queue.popleft()
+    if not queue and len(_rate_buckets) > _RATE_BUCKET_CAP:
+        for stale_key in [k for k, v in list(_rate_buckets.items()) if not v][:1000]:
+            _rate_buckets.pop(stale_key, None)
+    if len(queue) >= max_per_minute:
+        return False, int(window - (now - queue[0])) + 1
+    queue.append(now)
+    return True, 0
+
+
+def rate_limited(max_per_minute):
+    def decorator(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            ok, retry_after = _rate_limit_ok(f"{view.__name__}:{_client_ip()}", max_per_minute)
+            if not ok:
+                log.warning("rate limit hit: %s by %s", view.__name__, _client_ip())
+                response = jsonify({
+                    "error": "Rate limit exceeded",
+                    "limit_per_minute": max_per_minute,
+                    "retry_after_seconds": retry_after,
+                })
+                response.status_code = 429
+                response.headers["Retry-After"] = str(retry_after)
+                return response
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def require_officer_key(always):
+    """Protect an officer endpoint with the X-API-Key header.
+
+    always=True  -> the endpoint is unusable unless OFFICER_API_KEY is set
+                    (used for anything that mutates a decision).
+    always=False -> only enforced when OFFICER_API_KEY is configured, so a
+                    read-only demo works out of the box.
+    """
+    def decorator(view):
+        @functools.wraps(view)
+        def wrapper(*args, **kwargs):
+            if not OFFICER_API_KEY:
+                if always:
+                    return jsonify({
+                        "error": "Officer review is not configured on this deployment",
+                        "detail": "Set the OFFICER_API_KEY environment variable to enable it.",
+                    }), 503
+                if not PROTECT_READS:
+                    return view(*args, **kwargs)
+                return jsonify({"error": "Read endpoints are protected but no API key is set"}), 503
+
+            supplied = request.headers.get("X-API-Key", "")
+            # Constant-time comparison: do not leak the key through timing.
+            if not supplied or not hmac.compare_digest(supplied, OFFICER_API_KEY):
+                log.warning("rejected officer request to %s from %s",
+                            request.path, _client_ip())
+                return jsonify({"error": "Invalid or missing X-API-Key"}), 401
+            g.officer_authenticated = True
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@app.errorhandler(413)
+def payload_too_large(_error):
+    return jsonify({
+        "error": "Payload too large",
+        "max_megabytes": MAX_CONTENT_LENGTH // (1024 * 1024),
+        "detail": "Compress the images or reduce their resolution before submitting.",
+    }), 413
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    return jsonify({"error": "Not found", "path": request.path}), 404
+
+
+@app.errorhandler(500)
+def internal_error(error):                               # pragma: no cover
+    log.exception("unhandled error: %s", error)
+    return jsonify({"error": "Internal server error"}), 500
 
 
 # --------------------------------------------------------------------------
@@ -254,13 +461,16 @@ def assess_image_quality(image, min_dimension):
     return len(issues) == 0, details, issues
 
 
+# --------------------------------------------------------------------------
+# Face detection, embedding and matching
+# --------------------------------------------------------------------------
+
 def detect_faces(image):
     """Detect faces, best engine first.
 
-    Returns a list of dicts (largest face first):
+    Returns (faces, engine) where each face is
         {"box": (x, y, w, h), "row": <YuNet row or None>, "confidence": float}
-    The YuNet row carries the 5 facial landmarks that SFace needs to align the
-    crop, so it is passed through rather than discarded.
+    The YuNet row carries the 5 landmarks that SFace needs to align the crop.
     """
     if image is None:
         return [], "none"
@@ -272,20 +482,20 @@ def detect_faces(image):
             _YUNET.setInputSize((width, height))
             _, faces = _YUNET.detect(image)
             if faces is not None and len(faces):
-                detected = []
-                for row in faces:
-                    x, y, w, h = (int(v) for v in row[:4])
-                    detected.append({
-                        "box": (max(0, x), max(0, y), w, h),
-                        "row": row,
-                        "confidence": round(float(row[14]), 4),
-                    })
+                detected = [{
+                    "box": (max(0, int(row[0])), max(0, int(row[1])),
+                            int(row[2]), int(row[3])),
+                    "row": row,
+                    "confidence": round(float(row[14]), 4),
+                } for row in faces]
                 detected.sort(key=lambda d: d["box"][2] * d["box"][3], reverse=True)
                 return detected, "yunet"
-        except Exception:
-            pass
+            # YuNet ran and found nothing. Do not let the weaker Haar detector
+            # overrule it: that would silently downgrade the 1:1 match too.
+            return [], "yunet"
+        except Exception as exc:
+            log.warning("YuNet detection failed, falling back to Haar: %s", exc)
 
-    # Fallback: Haar cascade (no landmarks, so SFace alignment is unavailable)
     gray = cv2.equalizeHist(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
     faces = _FACE_CASCADE.detectMultiScale(
         gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40)
@@ -296,6 +506,28 @@ def detect_faces(image):
                 for f in faces]
     detected.sort(key=lambda d: d["box"][2] * d["box"][3], reverse=True)
     return detected, "haar"
+
+
+def compute_embedding(image, face):
+    """SFace 128-d embedding for a detected face, or None."""
+    if _SFACE is None or not face or face.get("row") is None:
+        return None
+    try:
+        aligned = _SFACE.alignCrop(image, face["row"])
+        return _SFACE.feature(aligned)
+    except Exception as exc:
+        log.warning("embedding failed: %s", exc)
+        return None
+
+
+def cosine_similarity(feat_a, feat_b):
+    """Cosine similarity between two SFace feature vectors."""
+    a = np.asarray(feat_a, dtype=np.float32).ravel()
+    b = np.asarray(feat_b, dtype=np.float32).ravel()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom == 0.0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
 
 
 def crop_normalised_face(image, box, size=128):
@@ -313,9 +545,9 @@ def crop_normalised_face(image, box, size=128):
 
 
 def _cosine_to_score(cosine):
-    """Map SFace cosine similarity onto an explainable 0-100 scale, calibrated
-    so that the official same-identity threshold (0.363) lands exactly on 70 -
-    the same value the risk engine treats as 'verified'."""
+    """Map cosine similarity onto an explainable 0-100 scale, calibrated so the
+    official same-identity threshold (0.363) lands exactly on 70 - the value
+    the risk engine treats as 'verified'."""
     if cosine >= SFACE_COSINE_THRESHOLD:
         span = max(1e-6, 1.0 - SFACE_COSINE_THRESHOLD)
         return 70.0 + ((cosine - SFACE_COSINE_THRESHOLD) / span) * 30.0
@@ -325,7 +557,7 @@ def _cosine_to_score(cosine):
 def _match_faces_classical(doc_face, selfie_face):
     """Fallback 1:1 comparison when the SFace model is unavailable."""
     if doc_face is None or selfie_face is None:
-        return 0.0, {"method": "unavailable"}
+        return 0.0, {"method": "unavailable", "is_deep_model": False}
 
     hist_a = cv2.calcHist([doc_face], [0], None, [256], [0, 256])
     hist_b = cv2.calcHist([selfie_face], [0], None, [256], [0, 256])
@@ -362,51 +594,108 @@ def _match_faces_classical(doc_face, selfie_face):
     }
 
 
-def match_faces(doc_image, doc_face, selfie_image, selfie_face):
-    """1:1 face verification.
-
-    Preferred path: SFace 128-d embeddings compared by cosine similarity, on
-    landmark-aligned crops. Falls back to classical correlation when the model
-    or the landmarks are missing.
-    """
+def match_faces(doc_image, doc_face, selfie_image, selfie_face,
+                doc_embedding=None, selfie_embedding=None):
+    """1:1 face verification, preferring SFace embeddings."""
     if not doc_face or not selfie_face:
-        return 0.0, {"method": "unavailable"}
+        return 0.0, {"method": "unavailable", "is_deep_model": False}
 
-    if _SFACE is not None and doc_face.get("row") is not None \
-            and selfie_face.get("row") is not None:
-        try:
-            aligned_doc = _SFACE.alignCrop(doc_image, doc_face["row"])
-            aligned_selfie = _SFACE.alignCrop(selfie_image, selfie_face["row"])
-            feat_doc = _SFACE.feature(aligned_doc)
-            feat_selfie = _SFACE.feature(aligned_selfie)
-            cosine = float(_SFACE.match(
-                feat_doc, feat_selfie, cv2.FaceRecognizerSF_FR_COSINE
-            ))
-            score = round(_cosine_to_score(cosine), 2)
-            return score, {
-                "method": "SFace 128-d embedding, cosine similarity",
-                "is_deep_model": True,
-                "cosine_similarity": round(cosine, 4),
-                "same_identity_threshold": SFACE_COSINE_THRESHOLD,
-                "identity_verified": bool(cosine >= SFACE_COSINE_THRESHOLD),
-                "embedding_dimensions": int(feat_doc.shape[1]),
-            }
-        except Exception as exc:
-            classical_score, breakdown = _match_faces_classical(
-                crop_normalised_face(doc_image, doc_face["box"]),
-                crop_normalised_face(selfie_image, selfie_face["box"]),
-            )
-            breakdown["fallback_reason"] = f"SFace failed: {exc}"
-            return classical_score, breakdown
+    if doc_embedding is not None and selfie_embedding is not None:
+        cosine = cosine_similarity(doc_embedding, selfie_embedding)
+        return round(_cosine_to_score(cosine), 2), {
+            "method": "SFace 128-d embedding, cosine similarity",
+            "is_deep_model": True,
+            "cosine_similarity": round(cosine, 4),
+            "same_identity_threshold": SFACE_COSINE_THRESHOLD,
+            "identity_verified": bool(cosine >= SFACE_COSINE_THRESHOLD),
+            "embedding_dimensions": int(np.asarray(doc_embedding).size),
+        }
 
-    classical_score, breakdown = _match_faces_classical(
+    score, breakdown = _match_faces_classical(
         crop_normalised_face(doc_image, doc_face["box"]),
         crop_normalised_face(selfie_image, selfie_face["box"]),
     )
     breakdown["fallback_reason"] = (
         "SFace model not loaded" if _SFACE is None else "No facial landmarks available"
     )
-    return classical_score, breakdown
+    return score, breakdown
+
+
+# --------------------------------------------------------------------------
+# 1:N de-duplication
+# --------------------------------------------------------------------------
+
+def find_duplicate_faces(db, embedding, id_type=None, masked_id=None,
+                         threshold=None, max_hits=5):
+    """Search stored face embeddings for the submitted face.
+
+    Catches one person enrolling under several identities - the fraud pattern
+    a 1:1 check alone cannot see.
+
+    Only trustworthy records are searched: the selfie must have matched its own
+    document, and the record must not itself be a flagged duplicate or refused
+    by an officer. Otherwise a failed impostor attempt would leave a false
+    face/ID pairing behind that later gets the real person rejected.
+    """
+    if embedding is None or not DEDUP_ACTIVE:
+        return []
+
+    threshold = DEDUP_THRESHOLD if threshold is None else threshold
+    probe = np.asarray(embedding, dtype=np.float32).ravel()
+    probe_norm = float(np.linalg.norm(probe))
+    if probe_norm == 0.0:
+        return []
+
+    rows = (db.query(VerificationSubmission)
+              .filter(VerificationSubmission.face_embedding.isnot(None),
+                      VerificationSubmission.face_match_score >= FACE_VERIFIED_SCORE,
+                      VerificationSubmission.duplicate_of.is_(None),
+                      or_(VerificationSubmission.final_decision.is_(None),
+                          VerificationSubmission.final_decision != "REJECTED"))
+              .order_by(VerificationSubmission.created_at.desc())
+              .limit(DEDUP_SCAN_LIMIT).all())
+
+    hits = []
+    for row in rows:
+        try:
+            stored = np.frombuffer(row.face_embedding, dtype=np.float32)
+        except Exception:
+            continue
+        if stored.size != probe.size:
+            continue
+        denom = probe_norm * float(np.linalg.norm(stored))
+        if denom == 0.0:
+            continue
+        cosine = float(np.dot(probe, stored) / denom)
+        if cosine < threshold:
+            continue
+
+        # The same face is only fraud when it holds two DIFFERENT numbers of
+        # the SAME kind of ID. Owning both a passport and an Aadhaar is normal,
+        # and an unreadable number proves nothing: both go to an officer.
+        if not (row.masked_id_number and masked_id and row.detected_id_type and id_type):
+            relationship = "unknown_identity"
+        elif row.detected_id_type != id_type:
+            relationship = "other_document_type"
+        elif row.masked_id_number == masked_id:
+            relationship = "same_identity"
+        else:
+            relationship = "different_identity"
+
+        hits.append({
+            "submission_id": row.id,
+            "cosine_similarity": round(cosine, 4),
+            "document_type": row.document_type,
+            "masked_id_number": row.masked_id_number,
+            "decision": row.final_decision or row.decision,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "relationship": relationship,
+        })
+
+    # Conflicts first, so repeat applications can never push one off the list.
+    hits.sort(key=lambda h: (h["relationship"] != "different_identity",
+                             -h["cosine_similarity"]))
+    return hits[:max_hits]
 
 
 # --------------------------------------------------------------------------
@@ -414,11 +703,38 @@ def match_faces(doc_image, doc_face, selfie_image, selfie_face):
 # --------------------------------------------------------------------------
 
 ID_PATTERNS = {
-    "AADHAAR": re.compile(r"\b(\d{4})\s?(\d{4})\s?(\d{4})\b"),
+    # Exactly 12 digits: a neighbouring group (a birth year, a 16-digit VID)
+    # must not be absorbed into the number.
+    "AADHAAR": re.compile(r"(?<!\d)(?<!\d )[2-9]\d{3} ?\d{4} ?\d{4}(?! ?\d)"),
     "PASSPORT": re.compile(r"\b([A-PR-WY][0-9]{7})\b"),
     "VOTER_ID": re.compile(r"\b([A-Z]{3}[0-9]{7})\b"),
     "DRIVING_LICENSE": re.compile(r"\b([A-Z]{2}[-\s]?\d{2}[-\s]?\d{4}[-\s]?\d{7})\b"),
 }
+
+
+_VERHOEFF_D = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9), (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+    (2, 3, 4, 0, 1, 7, 8, 9, 5, 6), (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+    (4, 0, 1, 2, 3, 9, 5, 6, 7, 8), (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+    (6, 5, 9, 8, 7, 1, 0, 4, 3, 2), (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+    (8, 7, 6, 5, 9, 3, 2, 1, 0, 4), (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+)
+_VERHOEFF_P = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9), (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+    (5, 8, 0, 3, 7, 9, 6, 1, 4, 2), (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+    (9, 4, 5, 3, 1, 2, 6, 8, 7, 0), (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+    (2, 7, 9, 3, 8, 0, 6, 4, 1, 5), (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+)
+
+
+def aadhaar_checksum_ok(value):
+    """Verhoeff check digit, as used by Aadhaar. It catches every single-digit
+    OCR misread, which would otherwise look like a second identity."""
+    digits = re.sub(r"\D", "", value)
+    check = 0
+    for position, digit in enumerate(reversed(digits)):
+        check = _VERHOEFF_D[check][_VERHOEFF_P[position % 8][int(digit)]]
+    return len(digits) == 12 and check == 0
 
 
 def mask_identifier(kind, raw_value):
@@ -432,6 +748,7 @@ def mask_identifier(kind, raw_value):
     return f"{'X' * (len(digits_only) - 4)}{tail}"
 
 
+@functools.lru_cache(maxsize=1)      # spawns a process, and cannot change at runtime
 def tesseract_available():
     if not _TESSERACT_IMPORTED:
         return False
@@ -452,7 +769,6 @@ def extract_document_text(image, declared_type=None):
         "detected_id_type": None,
         "masked_id_number": None,
         "id_format_valid": False,
-        "text_preview": "",
         "note": "",
     }
 
@@ -476,26 +792,31 @@ def extract_document_text(image, declared_type=None):
 
     words = raw_text.split()
     cleaned = " ".join(words)
-    upper = cleaned.upper()
+    # Keep line breaks: joining lines would fuse unrelated numbers together.
+    lines = [" ".join(line.split()) for line in raw_text.upper().splitlines()]
 
     result["ocr_available"] = True
     result["characters_read"] = len(cleaned)
     result["words_read"] = len(words)
     # Confidence proxy: how much legible text the engine actually recovered.
     result["ocr_confidence"] = round(min(99.0, len(words) * 4.0), 2)
-    result["text_preview"] = cleaned[:120]
 
     search_order = ([declared_type] if declared_type in ID_PATTERNS else []) + \
                    [k for k in ID_PATTERNS if k != declared_type]
     for kind in search_order:
-        match = ID_PATTERNS[kind].search(upper)
+        match = next((m for m in map(ID_PATTERNS[kind].search, lines) if m), None)
+        if match and kind == "AADHAAR" and not aadhaar_checksum_ok(match.group(0)):
+            result["note"] = "Aadhaar number failed its checksum (misread or invalid)"
+            continue
         if match:
             result["detected_id_type"] = kind
             result["masked_id_number"] = mask_identifier(kind, match.group(0))
             result["id_format_valid"] = True
             break
 
-    if not result["id_format_valid"]:
+    if result["id_format_valid"]:
+        result["note"] = ""
+    elif not result["note"]:
         result["note"] = "No recognisable ID number format found in the document text"
 
     return result
@@ -513,7 +834,6 @@ def score_document(quality_ok, quality, issues, ocr):
     sharpness = quality.get("sharpness_variance", 0.0)
     std_dev = quality.get("std_dev", 0.0)
 
-    # Forensic component: detail richness and focus.
     focus_component = min(100.0, 45.0 + (sharpness / 12.0))
     detail_component = min(100.0, (std_dev / 70.0) * 100.0)
     forensic = (0.6 * focus_component) + (0.4 * detail_component)
@@ -526,8 +846,7 @@ def score_document(quality_ok, quality, issues, ocr):
         # unverifiable document can never be auto-approved on looks alone.
         score = min(82.0, forensic)
 
-    for _ in issues:
-        score -= 8.0
+    score -= 8.0 * len(issues)
     return round(max(0.0, min(99.0, score)), 2)
 
 
@@ -543,8 +862,6 @@ def score_liveness(quality_ok, quality, issues, faces, image):
     focus_component = min(100.0, 40.0 + (sharpness / 10.0))
     detail_component = min(100.0, (std_dev / 65.0) * 100.0)
 
-    # Colour realism: flat / greyscale-looking captures suggest a photo of a
-    # photo or a printed spoof rather than a live capture.
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     saturation = float(np.mean(hsv[:, :, 1]))
     colour_component = min(100.0, (saturation / 90.0) * 100.0)
@@ -555,12 +872,15 @@ def score_liveness(quality_ok, quality, issues, faces, image):
         notes.append(f"{len(faces)} faces detected - only the largest was screened")
 
     score = (0.40 * focus_component) + (0.25 * detail_component) + (0.35 * colour_component)
-    for _ in issues:
-        score -= 10.0
+    score -= 10.0 * len(issues)
     return round(max(0.0, min(99.0, score)), 2), notes
 
 
-def evaluate_risk(document_score, liveness_score, face_match_score, blocking_issues):
+UNRESOLVED_RELATIONSHIPS = ("unknown_identity", "other_document_type")
+
+
+def evaluate_risk(document_score, liveness_score, face_match_score,
+                  blocking_issues, duplicate_hits, face_verified):
     """Weighted multi-factor decision."""
     if blocking_issues:
         return 0.0, "REJECTED", "Submission rejected at intake: " + "; ".join(blocking_issues)
@@ -568,6 +888,39 @@ def evaluate_risk(document_score, liveness_score, face_match_score, blocking_iss
     overall = round(
         (0.40 * document_score) + (0.25 * liveness_score) + (0.35 * face_match_score), 2
     )
+
+    # Good image quality must never compensate for the wrong face, and the
+    # correlation fallback is too weak to approve anyone on its own.
+    if not face_verified:
+        if overall >= REVIEW_THRESHOLD:
+            return overall, "REVIEW", (
+                "The selfie was not confirmed as the person on the document. "
+                "Referred to an officer.")
+        return overall, "REJECTED", (
+            "The selfie was not confirmed as the person on the document.")
+
+    # A face already enrolled under a DIFFERENT identity outranks a good score.
+    conflicting = [h for h in duplicate_hits if h.get("relationship") == "different_identity"]
+    if conflicting:
+        best = conflicting[0]
+        return overall, "REJECTED", (
+            f"Duplicate identity detected: this face already appears on submission "
+            f"{best['submission_id'][:8]} ({best['document_type']}, ID "
+            f"{best['masked_id_number'] or 'unknown'}) at cosine "
+            f"{best['cosine_similarity']}. Referred for fraud investigation."
+        )
+
+    # Face seen before but the identity could not be confirmed either way -
+    # a human decides, rather than the system guessing.
+    unknown = [h for h in duplicate_hits
+               if h.get("relationship") in UNRESOLVED_RELATIONSHIPS]
+    if unknown and overall >= REVIEW_THRESHOLD:
+        best = unknown[0]
+        return overall, "REVIEW", (
+            f"This face matches earlier submission {best['submission_id'][:8]} at cosine "
+            f"{best['cosine_similarity']}, but the two ID numbers cannot be compared "
+            f"(unreadable, or different kinds of document). Referred to an officer."
+        )
 
     if overall >= APPROVE_THRESHOLD:
         decision = "APPROVED"
@@ -590,7 +943,7 @@ def health_check():
     return jsonify({
         "status": "healthy",
         "service": "identity-screening-api",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "timestamp": datetime.datetime.utcnow().isoformat(),
         "database": str(engine.url),
         "capabilities": {
@@ -598,14 +951,23 @@ def health_check():
                 "haar" if not _FACE_CASCADE.empty() else "none"),
             "face_matcher": "sface-embeddings" if _SFACE is not None else "classical-correlation",
             "deep_face_models_loaded": bool(_YUNET is not None and _SFACE is not None),
+            "deduplication": DEDUP_ACTIVE,
             "ocr": tesseract_available(),
+            "officer_review": bool(OFFICER_API_KEY),
             "opencv_version": cv2.__version__,
+        },
+        "limits": {
+            "max_upload_megabytes": MAX_CONTENT_LENGTH // (1024 * 1024),
+            "verify_requests_per_minute": VERIFY_RATE_LIMIT,
+            "read_requests_per_minute": READ_RATE_LIMIT,
         },
     }), 200
 
 
 @app.route("/api/v1/verify/identity", methods=["POST"])
+@rate_limited(VERIFY_RATE_LIMIT)
 def verify_identity():
+    started = time.monotonic()
     payload = request.get_json(silent=True) or {}
     document = payload.get("document") or {}
     biometric = payload.get("biometric") or {}
@@ -624,7 +986,8 @@ def verify_identity():
 
     # --- Stage 1: quality gating -------------------------------------------
     doc_ok, doc_quality, doc_issues = assess_image_quality(doc_img, MIN_DOC_DIMENSION)
-    selfie_ok, selfie_quality, selfie_issues = assess_image_quality(selfie_img, MIN_FACE_DIMENSION)
+    selfie_ok, selfie_quality, selfie_issues = assess_image_quality(
+        selfie_img, MIN_FACE_DIMENSION)
 
     blocking = []
     for issue in doc_issues:
@@ -634,7 +997,7 @@ def verify_identity():
         if "blank" in issue or "Resolution too low" in issue:
             blocking.append(f"Selfie: {issue}")
 
-    # --- Stage 2: face detection + 1:1 match --------------------------------
+    # --- Stage 2: face detection, embeddings, 1:1 match ---------------------
     doc_faces, doc_engine = detect_faces(doc_img)
     selfie_faces, selfie_engine = detect_faces(selfie_img)
 
@@ -643,11 +1006,18 @@ def verify_identity():
     if not doc_faces:
         blocking.append("Document: no photograph detected on the ID")
 
-    face_match_score, face_breakdown = 0.0, {"method": "not run"}
+    doc_embedding = compute_embedding(doc_img, doc_faces[0]) if doc_faces else None
+    selfie_embedding = compute_embedding(selfie_img, selfie_faces[0]) if selfie_faces else None
+
+    face_match_score, face_breakdown = 0.0, {"method": "not run", "is_deep_model": False}
     if doc_faces and selfie_faces:
         face_match_score, face_breakdown = match_faces(
-            doc_img, doc_faces[0], selfie_img, selfie_faces[0]
+            doc_img, doc_faces[0], selfie_img, selfie_faces[0],
+            doc_embedding, selfie_embedding,
         )
+
+    # Only an embedding match counts as verified (absent on the fallback path).
+    face_verified = face_breakdown.get("identity_verified") is True
 
     # --- Stage 3: OCR + document forensics ----------------------------------
     ocr = extract_document_text(doc_img, declared_type)
@@ -656,16 +1026,27 @@ def verify_identity():
         selfie_ok, selfie_quality, selfie_issues, selfie_faces, selfie_img
     )
 
-    # --- Stage 4: risk decision ---------------------------------------------
-    overall, decision, reason = evaluate_risk(
-        document_score, liveness_score, face_match_score, blocking
-    )
-
+    # --- Stage 4: 1:N de-duplication ----------------------------------------
     submission_id = str(uuid.uuid4())
-    appeal_url = f"{APPEAL_BASE_URL}/{submission_id}"
-
     db = SessionLocal()
     try:
+        duplicate_hits = []
+        if not blocking and face_verified:
+            duplicate_hits = find_duplicate_faces(
+                db, selfie_embedding, ocr["detected_id_type"], ocr["masked_id_number"])
+
+        # --- Stage 5: risk decision -----------------------------------------
+        overall, decision, reason = evaluate_risk(
+            document_score, liveness_score, face_match_score, blocking, duplicate_hits,
+            face_verified
+        )
+
+        conflicting = [h for h in duplicate_hits
+                       if h.get("relationship") == "different_identity"]
+        unresolved = [h for h in duplicate_hits
+                      if h.get("relationship") in UNRESOLVED_RELATIONSHIPS]
+        appeal_url = f"{APPEAL_BASE_URL}/{submission_id}"
+
         db.add(VerificationSubmission(
             id=submission_id,
             user_id=payload.get("user_id", "guest"),
@@ -678,27 +1059,58 @@ def verify_identity():
             decision=decision,
             decision_reason=reason,
             masked_id_number=ocr["masked_id_number"],
+            detected_id_type=ocr["detected_id_type"],
             faces_detected_document=len(doc_faces),
             faces_detected_selfie=len(selfie_faces),
             appeal_url=appeal_url,
+            face_embedding=(
+                np.asarray(selfie_embedding, dtype=np.float32).tobytes()
+                if (selfie_embedding is not None and DEDUP_ACTIVE) else None
+            ),
+            duplicate_of=conflicting[0]["submission_id"] if conflicting else None,
+            duplicate_similarity=conflicting[0]["cosine_similarity"] if conflicting else None,
         ))
         db.add(AuditLog(
             submission_id=submission_id,
             action=f"VERIFICATION_{decision}",
             status="COMMITTED",
+            actor="system",
+            detail=reason,
         ))
+        if conflicting:
+            db.add(AuditLog(
+                submission_id=submission_id,
+                action="DUPLICATE_IDENTITY_FLAGGED",
+                status="ESCALATED",
+                actor="system",
+                detail=(f"Matches {conflicting[0]['submission_id']} at cosine "
+                        f"{conflicting[0]['cosine_similarity']}"),
+            ))
         db.commit()
     except Exception as exc:
         db.rollback()
+        log.exception("failed to persist submission")
         return jsonify({"error": f"Could not persist submission: {exc}"}), 500
     finally:
         db.close()
 
     passed, failed = [], []
     (passed if not blocking else failed).append("Intake quality gate")
-    (passed if face_match_score >= 50 else failed).append("1:1 face verification")
+    (passed if face_verified else failed).append("1:1 face verification")
     (passed if liveness_score >= 60 else failed).append("Passive liveness")
     (passed if ocr["id_format_valid"] else failed).append("ID number format validation")
+    (failed if conflicting else passed).append("1:N duplicate-identity screening")
+
+    dedup_warnings = []
+    if unresolved:
+        dedup_warnings.append(
+            f"Face matches {len(unresolved)} earlier submission(s) whose ID number "
+            f"cannot be compared with this one"
+        )
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    log.info("verification %s -> %s (overall %.2f, face %.2f, %d ms)",
+             submission_id[:8], decision, overall, face_match_score, elapsed_ms)
 
     return jsonify({
         "submission_id": submission_id,
@@ -718,20 +1130,31 @@ def verify_identity():
             "selfie_face_confidence": selfie_faces[0]["confidence"] if selfie_faces else None,
             **face_breakdown,
         },
+        "duplicate_screening": {
+            "enabled": DEDUP_ACTIVE,
+            "threshold": DEDUP_THRESHOLD,
+            "matches_found": len(duplicate_hits),
+            "conflicting_identity": bool(conflicting),
+            "unresolved_identity": bool(unresolved),
+            "matches": duplicate_hits,
+        },
         "ocr_data": ocr,
         "image_quality": {"document": doc_quality, "selfie": selfie_quality},
         "reasoning": {
             "passed_checks": passed,
             "failed_checks": failed,
-            "warnings": doc_issues + selfie_issues + liveness_notes,
+            "warnings": doc_issues + selfie_issues + liveness_notes + dedup_warnings,
             "blocking_issues": blocking,
         },
         "appeal_url": appeal_url,
+        "processing_time_ms": elapsed_ms,
         "timestamp": datetime.datetime.utcnow().isoformat(),
     }), 200
 
 
 @app.route("/api/v1/submissions", methods=["GET"])
+@rate_limited(READ_RATE_LIMIT)
+@require_officer_key(always=False)
 def list_submissions():
     """Officer audit queue - newest first."""
     try:
@@ -739,12 +1162,16 @@ def list_submissions():
     except ValueError:
         limit = 100
     decision_filter = request.args.get("decision")
+    awaiting = request.args.get("awaiting_review", "").lower() in ("1", "true", "yes")
 
     db = SessionLocal()
     try:
         query = db.query(VerificationSubmission)
         if decision_filter:
             query = query.filter(VerificationSubmission.decision == decision_filter.upper())
+        if awaiting:
+            query = query.filter(VerificationSubmission.decision == "REVIEW",
+                                 VerificationSubmission.final_decision.is_(None))
         rows = query.order_by(VerificationSubmission.created_at.desc()).limit(limit).all()
         return jsonify([row.as_dict() for row in rows]), 200
     finally:
@@ -752,6 +1179,8 @@ def list_submissions():
 
 
 @app.route("/api/v1/submissions/<submission_id>", methods=["GET"])
+@rate_limited(READ_RATE_LIMIT)
+@require_officer_key(always=False)
 def get_submission(submission_id):
     db = SessionLocal()
     try:
@@ -761,26 +1190,113 @@ def get_submission(submission_id):
         logs = (db.query(AuditLog)
                   .filter_by(submission_id=submission_id)
                   .order_by(AuditLog.timestamp.asc()).all())
-        return jsonify({**row.as_dict(), "audit_trail": [log.as_dict() for log in logs]}), 200
+        return jsonify({
+            **row.as_dict(include_embedding=True),
+            "audit_trail": [entry.as_dict() for entry in logs],
+        }), 200
+    finally:
+        db.close()
+
+
+@app.route("/api/v1/submissions/<submission_id>/decision", methods=["POST"])
+@rate_limited(READ_RATE_LIMIT)
+@require_officer_key(always=True)
+def officer_decision(submission_id):
+    """Record a verification officer's ruling on a screening result.
+
+    The automated decision is never overwritten - the officer's ruling is
+    stored alongside it, so the audit trail shows both what the system said
+    and what the human decided.
+    """
+    payload = request.get_json(silent=True) or {}
+    decision = str(payload.get("decision", "")).upper().strip()
+    officer_id = str(payload.get("officer_id", "")).strip()
+    notes = str(payload.get("notes", "")).strip()
+
+    if decision not in ("APPROVED", "REJECTED"):
+        return jsonify({
+            "error": "decision must be APPROVED or REJECTED",
+            "received": decision or None,
+        }), 422
+    if not officer_id:
+        return jsonify({"error": "officer_id is required for the audit trail"}), 422
+    if len(notes) > 2000:
+        return jsonify({"error": "notes must be 2000 characters or fewer"}), 422
+
+    db = SessionLocal()
+    try:
+        row = db.query(VerificationSubmission).filter_by(id=submission_id).first()
+        if row is None:
+            return jsonify({"error": "Submission not found"}), 404
+        if row.final_decision:
+            return jsonify({
+                "error": "This submission has already been reviewed",
+                "final_decision": row.final_decision,
+                "reviewed_by": row.reviewed_by,
+                "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+            }), 409
+
+        overridden = decision != row.decision
+        row.final_decision = decision
+        row.reviewed_by = officer_id[:64]
+        row.reviewed_at = datetime.datetime.utcnow()
+        row.review_notes = notes or None
+
+        db.add(AuditLog(
+            submission_id=submission_id,
+            action=f"OFFICER_{decision}",
+            status="OVERRIDE" if overridden else "CONFIRMED",
+            actor=officer_id[:64],
+            detail=notes or f"Officer {decision.lower()} the automated "
+                            f"{row.decision.lower()} result.",
+        ))
+        db.commit()
+        log.info("officer %s set %s on %s (automated was %s)",
+                 officer_id, decision, submission_id[:8], row.decision)
+        return jsonify({
+            "submission_id": submission_id,
+            "automated_decision": row.decision,
+            "final_decision": decision,
+            "overrode_system": overridden,
+            "reviewed_by": row.reviewed_by,
+            "reviewed_at": row.reviewed_at.isoformat(),
+        }), 200
+    except Exception as exc:
+        db.rollback()
+        log.exception("officer decision failed")
+        return jsonify({"error": f"Could not record decision: {exc}"}), 500
     finally:
         db.close()
 
 
 @app.route("/api/v1/stats", methods=["GET"])
+@rate_limited(READ_RATE_LIMIT)
+@require_officer_key(always=False)
 def stats():
     """Aggregate counters for the officer dashboard."""
     db = SessionLocal()
     try:
         rows = db.query(VerificationSubmission).all()
         total = len(rows)
-        counts = {"APPROVED": 0, "REVIEW": 0, "REJECTED": 0}
+        automated = {"APPROVED": 0, "REVIEW": 0, "REJECTED": 0}
+        effective = {"APPROVED": 0, "REVIEW": 0, "REJECTED": 0}
         for row in rows:
-            counts[row.decision] = counts.get(row.decision, 0) + 1
+            automated[row.decision] = automated.get(row.decision, 0) + 1
+            final = row.final_decision or row.decision
+            effective[final] = effective.get(final, 0) + 1
+
+        awaiting = sum(1 for r in rows if r.decision == "REVIEW" and not r.final_decision)
+        duplicates = sum(1 for r in rows if r.duplicate_of)
+        overrides = sum(1 for r in rows if r.final_decision and r.final_decision != r.decision)
         avg = round(sum(r.overall_risk_score for r in rows) / total, 2) if total else 0.0
+
         return jsonify({
             "total_submissions": total,
-            "decisions": counts,
-            "pending_review": counts.get("REVIEW", 0),
+            "decisions": automated,
+            "effective_decisions": effective,
+            "pending_review": awaiting,
+            "duplicate_identities_flagged": duplicates,
+            "officer_overrides": overrides,
             "average_overall_score": avg,
         }), 200
     finally:
@@ -789,4 +1305,10 @@ def stats():
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
+    log.info("starting identity-screening-api on port %s", port)
+    log.info("  face detector : %s", "yunet" if _YUNET else "haar")
+    log.info("  face matcher  : %s", "sface" if _SFACE else "classical")
+    log.info("  deduplication : %s", DEDUP_ACTIVE)
+    log.info("  ocr           : %s", tesseract_available())
+    log.info("  officer review: %s", bool(OFFICER_API_KEY))
     app.run(host="0.0.0.0", port=port, debug=bool(os.getenv("FLASK_DEBUG")))

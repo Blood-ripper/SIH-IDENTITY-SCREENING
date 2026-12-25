@@ -21,6 +21,10 @@ services:
       # Lock this down to the deployed frontend origin once its URL is known.
       - key: CORS_ORIGINS
         value: "*"
+      # Render generates this secret; read it from the dashboard. While it is
+      # set, the audit log and officer rulings require it as X-API-Key.
+      - key: OFFICER_API_KEY
+        generateValue: true
       - key: APPROVE_THRESHOLD
         value: "85"
       - key: REVIEW_THRESHOLD
