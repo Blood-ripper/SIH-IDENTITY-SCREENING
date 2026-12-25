@@ -64,10 +64,42 @@ export const verifyIdentity = async (documentBase64, selfieBase64, docType = 'PA
   return response.data;
 };
 
-export const verifyLive = async (documentBase64, frames, docType = 'PASSPORT') => {
+export const checkDocument = async (documentBase64, docType) => {
+  const response = await apiClient.post(
+    '/api/v1/document/check',
+    { document: { type: docType, file: documentBase64 } },
+    // Reading the text on a card can take a while on a cold, shared-CPU instance.
+    { timeout: 90000 },
+  );
+  return response.data;
+};
+
+export const getLivenessChallenge = async () => {
+  const response = await apiClient.get('/api/v1/liveness/challenge');
+  return response.data;
+};
+
+/** Where is the head pointing in this frame? Polled while the person is guided. */
+export const checkPose = async (frameBase64) => {
+  const response = await apiClient.post(
+    '/api/v1/liveness/pose',
+    { frame: frameBase64 },
+    { timeout: 15000 },
+  );
+  return response.data;
+};
+
+export const verifyLive = async (documentBase64, capture, docType = 'PASSPORT') => {
   const response = await apiClient.post(
     '/api/v1/verify/live',
-    { document: { type: docType, file: documentBase64 }, biometric: { frames } },
+    {
+      document: { type: docType, file: documentBase64 },
+      biometric: {
+        frames: capture.frames,
+        frame_steps: capture.frameSteps,
+        challenge: capture.challenge,
+      },
+    },
     // Several frames are run through face detection on a possibly cold instance.
     { timeout: 120000 },
   );
@@ -91,6 +123,37 @@ export const submitDecision = async (key, submissionId, { officerId, decision, n
     { headers: withKey(key) },
   );
   return response.data;
+};
+
+/** Download the verification log: format is 'html' (printable), 'csv' or 'json'. */
+export const downloadReport = async (key, format) => {
+  let response;
+  try {
+    response = await apiClient.get('/api/v1/report', {
+      params: { format },
+      headers: withKey(key),
+      responseType: 'blob',
+    });
+  } catch (err) {
+    // An error body arrives as a Blob too; unwrap it so callers see the message.
+    if (err?.response?.data instanceof Blob) {
+      try {
+        err.response.data = JSON.parse(await err.response.data.text());
+      } catch {
+        /* not JSON - leave as is */
+      }
+    }
+    throw err;
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `verification-${format === 'html' ? 'report' : 'log'}-${stamp}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 };
 
 export const getStats = async (key) => {

@@ -12,6 +12,10 @@ import {
   checkHealth,
   verifyIdentity,
   verifyLive,
+  checkDocument,
+  getLivenessChallenge,
+  checkPose,
+  downloadReport,
   listSubmissions,
   getStats,
   submitDecision,
@@ -129,6 +133,74 @@ function cameraErrorMessage(err) {
   }
 }
 
+// --- guided head-turn check ----------------------------------------------
+const STEP_TIMEOUT_MS = 25000;
+const POLL_GAP_MS = 100;
+
+function promptFor(steps, index) {
+  const pose = steps[index];
+  if (pose === 'RIGHT') return 'Slowly turn your head to your RIGHT  \u2192';
+  if (pose === 'LEFT') return '\u2190  Slowly turn your head to your LEFT';
+  return index === 0 ? 'Look straight at the camera' : 'Now look straight at the camera again';
+}
+
+const bannerStyle = (colour) => ({
+  marginTop: 8,
+  padding: '8px 10px',
+  borderRadius: 6,
+  border: `1px solid ${colour}`,
+  background: `${colour}22`,
+  color: '#F8FAFC',
+  fontSize: 12,
+  lineHeight: 1.45,
+});
+
+/** Tells the person, right after upload, what the system thinks the document is. */
+function DocCheckBanner({ check, onSwitch }) {
+  if (check.state === 'checking') {
+    return <div style={bannerStyle('#F59E0B')}>Reading the document...</div>;
+  }
+  if (check.state === 'error') {
+    return (
+      <div style={bannerStyle('#F59E0B')}>
+        {check.message} You can still continue; the server checks it again.
+      </div>
+    );
+  }
+  const colour =
+    check.status === 'match' ? '#10B981' : check.status === 'mismatch' ? '#EF4444' : '#F59E0B';
+  const icon = check.status === 'match' ? '\u2713' : check.status === 'mismatch' ? '\u2717' : '!';
+  return (
+    <div style={bannerStyle(colour)}>
+      <b>{icon} {check.message}</b>
+      {check.status === 'mismatch' && (
+        <div style={{ marginTop: 4 }}>
+          This document cannot be used for the selected type.{' '}
+          <button
+            type="button"
+            onClick={() => onSwitch(check.detected)}
+            style={{ cursor: 'pointer', marginRight: 6 }}
+          >
+            Switch to {String(check.detected).replace(/_/g, ' ')}
+          </button>
+          or upload the correct document.
+        </div>
+      )}
+      {check.status === 'unconfirmed' && (
+        <div style={{ marginTop: 4 }}>
+          You can still continue; an officer will review it instead of approving it automatically.
+        </div>
+      )}
+      {check.face_on_document === false && (
+        <div style={{ marginTop: 4 }}>No face photo was found on this document.</div>
+      )}
+      {(check.hints || []).map((hint) => (
+        <div key={hint} style={{ marginTop: 4, color: '#FCD34D' }}>{hint}</div>
+      ))}
+    </div>
+  );
+}
+
 /** Shrink a photo in the browser: two phone photos would exceed the API limit. */
 async function readImage(file) {
   const bitmap = await createImageBitmap(file);
@@ -163,13 +235,19 @@ export default function ScreeningScreen() {
   const [selfieMode, setSelfieMode] = useState('upload'); // 'upload' | 'live'
   const [cameraOn, setCameraOn] = useState(false);
   const [liveStatus, setLiveStatus] = useState('idle'); // idle|ready|capturing|done|error
-  const [liveProgress, setLiveProgress] = useState(0);
-  const [liveFrames, setLiveFrames] = useState([]);
+  const [liveCapture, setLiveCapture] = useState(null);   // {frames, frameSteps, challenge}
   const [livePreview, setLivePreview] = useState(null);
+  const [challengeSteps, setChallengeSteps] = useState([]);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [stepsDone, setStepsDone] = useState([]);
+  const [poseInfo, setPoseInfo] = useState(null);           // {rel, note} while guiding
+  const [docCheck, setDocCheck] = useState(null);           // result of the instant check
+  const [reportBusy, setReportBusy] = useState(false);
   const [cameras, setCameras] = useState([]);   // [{id, label}] once permission is granted
   const [cameraId, setCameraId] = useState('');
   const videoElRef = useRef(null);
   const streamRef = useRef(null);
+  const captureRun = useRef(0);   // bumped to cancel a guided capture in progress
 
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -273,6 +351,7 @@ export default function ScreeningScreen() {
 
   // --- live camera -------------------------------------------------------
   const stopCamera = useCallback(() => {
+    captureRun.current += 1;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -317,9 +396,10 @@ export default function ScreeningScreen() {
     stopCamera();
     setError(null);
     setResult(null);
-    setLiveFrames([]);
+    setLiveCapture(null);
     setLivePreview(null);
-    setLiveProgress(0);
+    setStepsDone([]);
+    setPoseInfo(null);
     setLiveStatus('starting');
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -382,23 +462,154 @@ export default function ScreeningScreen() {
     return canvas.toDataURL('image/jpeg', 0.7);
   };
 
-  const runLivenessCapture = async () => {
-    setLiveStatus('capturing');
+  // Guided capture, like a bank or Google sign-in: look straight, turn one way,
+  // look straight, turn the other way. The page polls the server for the head
+  // direction of each frame to know when a step is done; the server then checks
+  // the whole sequence again for itself before trusting any of it.
+  const runGuidedCapture = async () => {
+    captureRun.current += 1;
+    const run = captureRun.current;
+    const cancelled = () => captureRun.current !== run;
     setError(null);
-    const frames = [];
-    const total = 14;
-    for (let i = 0; i < total; i += 1) {
-      const frame = captureFrame();
-      if (frame) frames.push(frame);
-      setLiveProgress((i + 1) / total);
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((r) => setTimeout(r, 240));
+    setResult(null);
+    setLiveCapture(null);
+    setLivePreview(null);
+    setStepsDone([]);
+    setPoseInfo(null);
+    setLiveStatus('capturing');
+
+    const fail = (message) => {
+      if (cancelled()) return;
+      setLiveStatus('ready');
+      setPoseInfo(null);
+      setError(message);
+    };
+
+    let challenge;
+    try {
+      challenge = await getLivenessChallenge();
+    } catch (err) {
+      fail(err?.response?.data?.error || 'Could not start the liveness check. Is the server reachable?');
+      return;
     }
-    setLivePreview(frames[Math.floor(frames.length / 2)] || null);
+    if (cancelled()) return;
+
+    // Slightly stricter than the server, so a pass here is a pass there.
+    const turnNeeded = challenge.turn_threshold * 1.25;
+    const centerNeeded = challenge.center_tolerance * 0.7;
+    setChallengeSteps(challenge.steps);
+
+    const frames = [];
+    const frameSteps = [];
+    let baseline = null;
+    let failures = 0;
+
+    for (let step = 0; step < challenge.steps.length; step += 1) {
+      setStepIndex(step);
+      const pose = challenge.steps[step];
+      const recent = [];
+      const startedAt = Date.now();
+      let accepted = null;
+
+      while (!accepted) {
+        if (cancelled()) return;
+        if (Date.now() - startedAt > STEP_TIMEOUT_MS) {
+          fail(
+            `Step ${step + 1} (${pose.toLowerCase()}) was not completed in time. ` +
+              'Sit in good light, keep your whole face in view, and turn slowly.',
+          );
+          return;
+        }
+        const frame = captureFrame();
+        if (!frame) {
+          // eslint-disable-next-line no-await-in-loop
+          await sleep(150);
+          continue;
+        }
+        let info;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          info = await checkPose(frame);
+          failures = 0;
+        } catch (err) {
+          failures += 1;
+          if (failures >= 5) {
+            fail('Lost the connection to the server during the check. Please try again.');
+            return;
+          }
+          // eslint-disable-next-line no-await-in-loop
+          await sleep(err?.response?.status === 429 ? 1500 : 500);
+          continue;
+        }
+        if (cancelled()) return;
+
+        if (!info.face_found) {
+          recent.length = 0;
+          setPoseInfo({ note: 'No face found - move into the frame and face the camera' });
+        } else if (info.faces > 1) {
+          recent.length = 0;
+          setPoseInfo({ note: 'Only one person should be in view' });
+        } else {
+          const note = info.box[2] < 0.18 ? 'Move a little closer' : null;
+          if (baseline === null) {
+            recent.push({ frame, yaw: info.yaw });
+            if (recent.length > 3) recent.shift();
+            const spread = Math.max(...recent.map((r) => r.yaw)) - Math.min(...recent.map((r) => r.yaw));
+            setPoseInfo({ rel: null, note });
+            if (recent.length === 3 && spread <= 0.06) {
+              baseline = recent.reduce((sum, r) => sum + r.yaw, 0) / 3;
+              accepted = recent.slice();
+            }
+          } else {
+            const rel = info.yaw - baseline;
+            const ok =
+              pose === 'CENTER'
+                ? Math.abs(rel) <= centerNeeded
+                : pose === 'RIGHT'
+                  ? rel <= -turnNeeded
+                  : rel >= turnNeeded;
+            recent.push({ frame, ok });
+            if (recent.length > 4) recent.shift();
+            setPoseInfo({ rel, note });
+            const good = recent.filter((r) => r.ok);
+            if (good.length >= 3) accepted = good.slice(-3);
+          }
+        }
+        // eslint-disable-next-line no-await-in-loop
+        if (!accepted) await sleep(POLL_GAP_MS);
+      }
+
+      accepted.forEach((a) => {
+        frames.push(a.frame);
+        frameSteps.push(step);
+      });
+      setStepsDone((done) => [...done, step]);
+    }
+
+    if (cancelled()) return;
     stopCamera();
-    setLiveFrames(frames);
-    setLiveStatus(frames.length >= 6 ? 'done' : 'error');
-    if (frames.length < 6) setError('Capture failed - please try the live check again.');
+    setPoseInfo(null);
+    setLivePreview(frames[0] || null);       // a straight-on frame, not a mid-turn one
+    setLiveCapture({ frames, frameSteps, challenge: challenge.token });
+    setLiveStatus('done');
+  };
+
+  const handleReport = async (format) => {
+    setReportBusy(true);
+    setAuditError(null);
+    try {
+      await downloadReport(apiKey, format);
+    } catch (err) {
+      setAuditError(
+        err?.response?.status === 401
+          ? apiKey
+            ? 'That officer key was not accepted.'
+            : 'Enter the officer key to download the report.'
+          : err?.response?.data?.error || err?.message || 'Could not download the report',
+      );
+    } finally {
+      setReportBusy(false);
+    }
   };
 
   const handleVerification = async () => {
@@ -406,10 +617,14 @@ export default function ScreeningScreen() {
       setError('Upload the ID document before running a check.');
       return;
     }
-    if (selfieMode === 'live' ? liveFrames.length < 6 : !selfieBase64) {
+    if (docCheck?.status === 'mismatch') {
+      setError(`${docCheck.message} Choose the matching document type or upload the right document.`);
+      return;
+    }
+    if (selfieMode === 'live' ? !liveCapture : !selfieBase64) {
       setError(
         selfieMode === 'live'
-          ? 'Run the live liveness check (turn your head) before verifying.'
+          ? 'Complete the live head-turn check before verifying.'
           : 'Upload the selfie before running a check.',
       );
       return;
@@ -418,19 +633,54 @@ export default function ScreeningScreen() {
     setError(null);
     setResult(null);
     try {
-      setResult(
-        selfieMode === 'live'
-          ? await verifyLive(docBase64, liveFrames, docType)
-          : await verifyIdentity(docBase64, selfieBase64, docType),
-      );
+      if (selfieMode === 'live') {
+        const outcome = await verifyLive(docBase64, liveCapture, docType);
+        setResult(outcome);
+      } else {
+        setResult(await verifyIdentity(docBase64, selfieBase64, docType));
+      }
     } catch (err) {
       setError(
         err?.response?.data?.error || err?.message || 'Verification request failed',
       );
     } finally {
+      if (selfieMode === 'live') {
+        // A challenge works for one attempt only: another try needs a fresh head-turn.
+        setLiveCapture(null);
+        setLiveStatus('idle');
+      }
       setLoading(false);
     }
   };
+
+  // Instant check of the uploaded document against the chosen type.
+  useEffect(() => {
+    if (!docBase64 || serverStatus !== 'ONLINE') {
+      setDocCheck(null);
+      return undefined;
+    }
+    let cancelled = false;
+    setDocCheck({ state: 'checking' });
+    const timer = setTimeout(async () => {
+      try {
+        const outcome = await checkDocument(docBase64, docType);
+        if (!cancelled) setDocCheck({ state: 'done', ...outcome });
+      } catch (err) {
+        if (!cancelled) {
+          setDocCheck({
+            state: 'error',
+            message: err?.response?.data?.error || 'Could not check the document just now.',
+          });
+        }
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [docBase64, docType, serverStatus]);
+
+  const runBlocked = docCheck?.state === 'checking' || docCheck?.status === 'mismatch';
 
   const statusColour =
     serverStatus === 'ONLINE' ? '#10B981' : serverStatus === 'CHECKING' ? '#F59E0B' : '#EF4444';
@@ -569,6 +819,7 @@ export default function ScreeningScreen() {
                   style={styles.fileInput}
                   onChange={(e) => handleFileUpload(e, setDocBase64)}
                 />
+                {docCheck && <DocCheckBanner check={docCheck} onSwitch={setDocType} />}
               </View>
 
               <View style={styles.uploadSlot}>
@@ -582,7 +833,7 @@ export default function ScreeningScreen() {
                         onPress={() => {
                           stopCamera();
                           setLiveStatus('idle');
-                          setLiveFrames([]);
+                          setLiveCapture(null);
                           setLivePreview(null);
                           setSelfieMode(m);
                         }}
@@ -614,7 +865,7 @@ export default function ScreeningScreen() {
                   </>
                 ) : (
                   <>
-                    <div style={{ ...styles.previewImage, position: 'relative', overflow: 'hidden', background: '#05070F' }}>
+                    <div style={{ ...styles.previewImage, height: 250, position: 'relative', overflow: 'hidden', background: '#05070F' }}>
                       <video
                         ref={videoElRef}
                         playsInline
@@ -626,26 +877,55 @@ export default function ScreeningScreen() {
                         }}
                       />
                       {!cameraOn && (livePreview ? (
-                        <img src={livePreview} alt="Captured" style={styles.previewImage} />
+                        <img src={livePreview} alt="Captured" style={{ ...styles.previewImage, height: 250 }} />
                       ) : (
-                        <div style={styles.placeholderBox}>Camera off</div>
+                        <div style={{ ...styles.placeholderBox, height: 250 }}>Camera off</div>
                       ))}
+                      {liveStatus === 'capturing' && challengeSteps.length > 0 && (
+                        <>
+                          <div style={styles.guidePrompt}>{promptFor(challengeSteps, stepIndex)}</div>
+                          {poseInfo?.note && <div style={styles.guideNote}>{poseInfo.note}</div>}
+                          {poseInfo?.rel != null && (
+                            <div style={styles.poseTrack}>
+                              <div
+                                style={{
+                                  ...styles.poseDot,
+                                  left: `${50 - (Math.max(-0.4, Math.min(0.4, poseInfo.rel)) / 0.4) * 50}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
 
-                    {liveStatus === 'capturing' && (
-                      <View style={styles.liveBar}>
-                        <View style={[styles.liveBarFill, { width: `${Math.round(liveProgress * 100)}%` }]} />
+                    {challengeSteps.length > 0 && (liveStatus === 'capturing' || liveStatus === 'done') && (
+                      <View style={styles.stepRow}>
+                        {challengeSteps.map((pose, i) => (
+                          <View
+                            key={`${pose}-${i}`}
+                            style={[
+                              styles.stepDot,
+                              stepsDone.includes(i) && styles.stepDotDone,
+                              liveStatus === 'capturing' && stepIndex === i && !stepsDone.includes(i) && styles.stepDotNow,
+                            ]}
+                          >
+                            <Text style={styles.stepDotText}>
+                              {stepsDone.includes(i) ? '\u2713' : i + 1}
+                            </Text>
+                          </View>
+                        ))}
                       </View>
                     )}
                     <Text style={styles.liveHint}>
                       {liveStatus === 'starting'
                         ? 'Opening the camera... allow access if your browser asks.'
                         : liveStatus === 'capturing'
-                          ? 'Turn your head slowly left, then right...'
+                          ? 'Follow the instruction on the video. Keep your whole face in view.'
                           : liveStatus === 'done'
-                            ? `Captured ${liveFrames.length} frames. Ready to verify.`
+                            ? 'Head-turn check complete. Ready to verify.'
                             : cameraOn
-                              ? 'Centre your face, then start the check.'
+                              ? 'Centre your face, then start the head-turn check.'
                               : 'Start the camera for a live liveness check.'}
                     </Text>
 
@@ -681,7 +961,7 @@ export default function ScreeningScreen() {
                     {cameraOn && (
                       <TouchableOpacity
                         style={styles.liveBtn}
-                        onPress={runLivenessCapture}
+                        onPress={runGuidedCapture}
                         disabled={liveStatus === 'capturing'}
                       >
                         <Text style={styles.liveBtnText}>Start head-turn check</Text>
@@ -693,14 +973,18 @@ export default function ScreeningScreen() {
             </View>
 
             <TouchableOpacity
-              style={[styles.runButton, loading && styles.runButtonDisabled]}
+              style={[styles.runButton, (loading || runBlocked) && styles.runButtonDisabled]}
               onPress={handleVerification}
-              disabled={loading}
+              disabled={loading || runBlocked}
             >
               {loading ? (
                 <ActivityIndicator color="#070E1E" />
               ) : (
-                <Text style={styles.runButtonText}>RUN IDENTITY VERIFICATION</Text>
+                <Text style={styles.runButtonText}>
+                  {docCheck?.status === 'mismatch'
+                    ? 'DOCUMENT TYPE DOES NOT MATCH'
+                    : 'RUN IDENTITY VERIFICATION'}
+                </Text>
               )}
             </TouchableOpacity>
             <Text style={styles.helpText}>
@@ -777,6 +1061,12 @@ export default function ScreeningScreen() {
                   />
                 )}
                 <DetailRow label="Method" value={result.face_verification?.method} />
+                {result.face_verification?.document_face_width_px != null && (
+                  <DetailRow
+                    label="Photo size on ID"
+                    value={`${result.face_verification.document_face_width_px} px wide`}
+                  />
+                )}
                 <DetailRow
                   label="Faces found"
                   value={`document: ${result.face_verification?.faces_on_document ?? 0}, selfie: ${
@@ -784,6 +1074,20 @@ export default function ScreeningScreen() {
                   }`}
                 />
               </View>
+
+              {result.liveness_analysis?.step_results && (
+                <View style={styles.detailBox}>
+                  <Text style={styles.detailTitle}>Live head-turn challenge</Text>
+                  {result.liveness_analysis.step_results.map((r) => (
+                    <DetailRow
+                      key={r.step}
+                      label={`Step ${r.step + 1}: ${r.pose.toLowerCase()}`}
+                      value={r.ok ? 'done' : 'not completed'}
+                      colour={r.ok ? '#10B981' : '#EF4444'}
+                    />
+                  ))}
+                </View>
+              )}
 
               {/* extracted identifier */}
               <View style={styles.detailBox}>
@@ -796,6 +1100,13 @@ export default function ScreeningScreen() {
                   label="Detected type"
                   value={result.ocr_data?.detected_id_type || 'Unrecognised'}
                 />
+                {result.document_type_check && (
+                  <DetailRow
+                    label="Document type"
+                    value={result.document_type_check.message}
+                    colour={result.document_type_check.status === 'match' ? '#10B981' : '#EF4444'}
+                  />
+                )}
                 <DetailRow
                   label="OCR"
                   value={
@@ -873,6 +1184,29 @@ export default function ScreeningScreen() {
             </View>
           )}
 
+          <Text style={styles.liveHint}>
+            Officer key: set on the server (OFFICER_API_KEY) and given to officers by the
+            administrator. Officer ID: your own staff ID; it is written next to every ruling you make.
+          </Text>
+
+          <View style={styles.reportRow}>
+            <Text style={styles.reportLabel}>Verification log document</Text>
+            <TouchableOpacity
+              style={[styles.reportBtn, reportBusy && styles.runButtonDisabled]}
+              disabled={reportBusy}
+              onPress={() => handleReport('html')}
+            >
+              <Text style={styles.reportBtnText}>Download report (HTML)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.reportBtn, reportBusy && styles.runButtonDisabled]}
+              disabled={reportBusy}
+              onPress={() => handleReport('csv')}
+            >
+              <Text style={styles.reportBtnText}>Export log (CSV)</Text>
+            </TouchableOpacity>
+          </View>
+
           {auditError && (
             <View style={styles.errorBox}>
               <Text style={styles.errorText}>{auditError}</Text>
@@ -901,6 +1235,7 @@ export default function ScreeningScreen() {
                   <tr style={styles.tableHeadRow}>
                     <th style={styles.th}>ID</th>
                     <th style={styles.th}>Type</th>
+                    <th style={styles.th}>Mode</th>
                     <th style={styles.th}>Doc</th>
                     <th style={styles.th}>Live</th>
                     <th style={styles.th}>Face</th>
@@ -918,6 +1253,7 @@ export default function ScreeningScreen() {
                         {String(row.id).slice(0, 8)}
                       </td>
                       <td style={styles.td}>{row.document_type}</td>
+                      <td style={styles.td}>{row.verification_mode || '-'}</td>
                       <td style={styles.td}>{row.document_score}</td>
                       <td style={styles.td}>{row.liveness_score}</td>
                       <td style={{ ...styles.td, fontWeight: 'bold' }}>
@@ -1061,8 +1397,19 @@ const styles = StyleSheet.create({
   modeBtnActive: { backgroundColor: '#38BDF8' },
   modeBtnText: { color: '#94A3B8', fontSize: 10, fontWeight: 'bold' },
   modeBtnTextActive: { color: '#070E1E' },
-  liveBar: { height: 6, backgroundColor: '#0B132B', borderRadius: 3, overflow: 'hidden', marginBottom: 8 },
-  liveBarFill: { height: 6, backgroundColor: '#38BDF8' },
+  guidePrompt: { position: 'absolute', top: 0, left: 0, right: 0, padding: '8px 10px', background: 'rgba(7,14,30,0.82)', color: '#F8FAFC', fontSize: 15, fontWeight: 'bold', textAlign: 'center' },
+  guideNote: { position: 'absolute', top: 42, left: 0, right: 0, padding: '4px 10px', background: 'rgba(245,158,11,0.85)', color: '#070E1E', fontSize: 12, fontWeight: 'bold', textAlign: 'center' },
+  poseTrack: { position: 'absolute', bottom: 12, left: '12%', right: '12%', height: 8, borderRadius: 4, background: 'rgba(248,250,252,0.25)' },
+  poseDot: { position: 'absolute', top: -4, width: 16, height: 16, marginLeft: -8, borderRadius: 8, background: '#38BDF8', border: '2px solid #F8FAFC' },
+  stepRow: { flexDirection: 'row', gap: 8, marginBottom: 8, justifyContent: 'center' },
+  stepDot: { width: 26, height: 26, borderRadius: 13, backgroundColor: '#0B132B', borderWidth: 1, borderColor: '#253966', alignItems: 'center', justifyContent: 'center' },
+  stepDotDone: { backgroundColor: '#10B981', borderColor: '#10B981' },
+  stepDotNow: { borderColor: '#38BDF8', borderWidth: 2 },
+  stepDotText: { color: '#F8FAFC', fontSize: 12, fontWeight: 'bold' },
+  reportRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
+  reportLabel: { color: '#94A3B8', fontSize: 11, fontWeight: 'bold' },
+  reportBtn: { borderWidth: 1, borderColor: '#38BDF8', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6 },
+  reportBtnText: { color: '#38BDF8', fontSize: 11, fontWeight: 'bold' },
   cameraSelect: { width: '100%', marginBottom: 8, padding: '7px 8px', backgroundColor: '#0B132B', color: '#F8FAFC', border: '1px solid #253966', borderRadius: 6, fontSize: 11 },
   liveHint: { color: '#94A3B8', fontSize: 11, marginBottom: 8, lineHeight: 15 },
   liveBtn: { backgroundColor: '#38BDF8', borderRadius: 6, paddingVertical: 9, alignItems: 'center' },

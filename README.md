@@ -27,7 +27,9 @@
 | **Document OCR** | Text extraction, ID-format and Aadhaar checksum validation | Tesseract via `pytesseract` |
 | **Privacy masking** | Full ID numbers never persisted | `1234 5678 9218` → `XXXX-XXXX-9218` |
 | **Passive liveness** | Focus, detail and colour-realism heuristics (upload mode) | OpenCV (see honesty note below) |
-| **Active liveness** | Live camera head-turn challenge: one steady face, real motion, a genuine yaw sweep (live mode) | YuNet landmarks + SFace consistency |
+| **Active liveness** | Guided live-camera challenge, like a sign-in check: look straight, turn one way, look straight, turn the other way (random order, signed, one use). The server re-measures every step from the frames | YuNet landmarks + SFace consistency |
+| **Document type check** | Reads the card text and refuses a document that is not the type chosen (an Aadhaar uploaded under Passport is flagged the moment it is uploaded) | Tesseract keywords + ID-number formats |
+| **Activity report** | Printable HTML report and CSV of the verification log: counts per decision, document type, day and ID number, officer rulings | `GET /api/v1/report` |
 | **Risk decision** | Weighted score → APPROVED / REVIEW / REJECTED | Document 40%, face match 35%, liveness 25% |
 | **Officer review** | Officer approves or rejects; the automated result is kept | API-key protected endpoint |
 | **Audit trail** | Submission records + append-only action log | SQLite via SQLAlchemy, UUID-keyed |
@@ -68,10 +70,16 @@ overstates its guarantees is worse than one that states its limits.
   attack and catch photocopies, blank frames and badly degraded captures. They
   will **not** stop a determined presentation attack (a high-quality printed
   face, a replayed video, or a deepfake).
-- The **live camera** mode adds an *active* check (the head must turn, the same
-  face must stay in view, the frames must not be frozen). That defeats a still
-  photo held up to the camera, but not a replayed video or a 3-D mask, and the
-  challenge is not randomised yet.
+- The **live camera** mode adds an *active* check: the person is guided through
+  centre, turn, centre, turn the other way (the first direction is random and the
+  challenge is a signed, single-use token). The server re-measures the head position
+  in every frame, and checks that the same face stayed in view and the frames were
+  not frozen. That defeats a still photo held up to the camera and a clip recorded for
+  a different challenge, but not a live replay of someone else's video, a 3-D mask or
+  a deepfake.
+- The **document type check** is keyword and number-format matching on OCR text. A card
+  too small or blurry to read is reported as "could not confirm" and can only reach an
+  officer (never an automatic approval); it is not treated as a mismatch.
 - Trained anti-spoofing / deepfake / document-forgery models are **future work**,
   documented in the project blueprint and deliberately not claimed here.
 
@@ -140,7 +148,11 @@ VITE_API_BASE_URL=https://your-api.onrender.com npm run build
 |--------|----------|---------|
 | `GET` | `/health` | Liveness probe + which engines (detector / matcher / OCR) are active |
 | `POST` | `/api/v1/verify/identity` | Run a full screening from a document photo + a selfie photo |
-| `POST` | `/api/v1/verify/live` | Real-time screening: a document photo + a burst of camera frames `{biometric: {frames: [...]}}` with a head-turn liveness check |
+| `POST` | `/api/v1/document/check` | Instant check at upload: is this the document type that was chosen? Nothing is stored |
+| `GET` | `/api/v1/liveness/challenge` | Start a guided head-turn check: random steps and a signed one-use token |
+| `POST` | `/api/v1/liveness/pose` | Head direction of one camera frame, polled while the person is guided |
+| `POST` | `/api/v1/verify/live` | Real-time screening: document + the guided capture `{biometric: {frames, frame_steps, challenge}}` |
+| `GET` | `/api/v1/report` | The verification log as a document: `?format=html` (printable), `csv` or `json`; needs `X-API-Key` |
 | `GET` | `/api/v1/submissions` | Officer audit queue, newest first (`?limit=`, `?decision=`) |
 | `GET` | `/api/v1/submissions/<id>` | One submission plus its audit trail |
 | `POST` | `/api/v1/submissions/<id>/decision` | Officer ruling: `{officer_id, decision, notes}`, needs `X-API-Key` |
@@ -272,7 +284,10 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 - [ ] Deepfake detection (frequency-domain + transformer)
 - [ ] Vector index (FAISS) for de-duplication; it currently scans the latest 5,000 records
 - [x] Active liveness: head-turn challenge from the live camera (done, heuristic)
-- [ ] Randomised challenges (blink / turn left / turn right in random order) and a trained anti-spoofing model
+- [x] Active liveness: guided head-turn challenge with a random, signed, one-use sequence (done, heuristic)
+- [ ] More challenge types (blink, smile) and a trained anti-spoofing model
+- [ ] Per-officer credentials (each officer's own key, so the officer ID cannot be typed freely)
+- [ ] A real database (Postgres) so the log survives restarts on free hosting
 - [ ] Role-based officer auth (JWT + MFA) and per-decision SHAP explanations
 - [ ] Postgres + object storage for retained, encrypted evidence
 

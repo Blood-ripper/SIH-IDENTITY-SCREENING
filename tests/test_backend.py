@@ -551,115 +551,188 @@ def test_submission_not_found(client, faces):
 
 
 # --------------------------------------------------------------------------
-# Active-liveness (real-time camera head-turn) tests
+# Guided live capture (head-turn challenge), document type, report
 # --------------------------------------------------------------------------
 
-def verify_live(client, document, frames, doc_type="AADHAAR"):
+STEP_LABELS = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+
+
+def get_challenge(client):
+    body = client.get("/api/v1/liveness/challenge").get_json()
+    return body["token"], body["steps"]
+
+
+def verify_live(client, document, frames, token, labels=STEP_LABELS, doc_type="AADHAAR"):
     return client.post("/api/v1/verify/live", json={
         "document": {"type": doc_type, "file": b64(document)},
-        "biometric": {"frames": [b64(f) for f in frames]},
+        "biometric": {"frames": [b64(f) for f in frames],
+                      "frame_steps": list(labels), "challenge": token},
     })
 
 
 def _yunet_row(nose_x, rex=100.0, lex=160.0):
-    """A minimal YuNet-shaped landmark row (box, 5 landmarks, score)."""
-    return np.array([
-        80, 80, 90, 90,          # box x,y,w,h
-        rex, 120.0,              # right eye
-        lex, 120.0,              # left eye
-        nose_x, 150.0,           # nose
-        110.0, 180.0,            # right mouth
-        150.0, 180.0,            # left mouth
-        0.95,                    # confidence
-    ], dtype=np.float32)
+    """A minimal YuNet-shaped row: box, 5 landmarks (right eye, left eye, nose,
+    mouth corners), confidence. Right eye is the one on the image-left."""
+    return np.array([80, 80, 90, 90, rex, 120.0, lex, 120.0, nose_x, 150.0,
+                     110.0, 180.0, 150.0, 180.0, 0.95], dtype=np.float32)
 
 
 def test_live_yaw_proxy_tracks_head_turn(client, faces):
-    # Nose centred between the eyes -> ~0; shifted right/left -> signed values.
+    # Nose centred between the eyes ~ 0. A turn to the person's RIGHT moves the
+    # nose toward image-LEFT (smaller x) -> negative; to the LEFT -> positive.
     assert abs(backend.yaw_proxy(_yunet_row(130.0))) < 0.01
     assert backend.yaw_proxy(_yunet_row(118.0)) < -0.15
     assert backend.yaw_proxy(_yunet_row(142.0)) > 0.15
     assert backend.yaw_proxy(_yunet_row(100.0, rex=100.0, lex=100.0)) is None
 
 
-def test_live_requires_minimum_frames(client, faces):
+def test_challenge_is_random_signed_and_single_use(client, faces):
+    orders = set()
+    for _ in range(30):
+        token, steps = get_challenge(client)
+        assert steps[0] == "CENTER" and steps[2] == "CENTER"
+        assert {steps[1], steps[3]} == {"LEFT", "RIGHT"}
+        orders.add(steps[1])
+    assert orders == {"LEFT", "RIGHT"}, "the first direction should vary"
+
+    token, _ = get_challenge(client)
+    body, why = backend.open_challenge(token)
+    assert body is not None and why is None
+    tampered = token[:-4] + ("0000" if token[-4:] != "0000" else "1111")
+    assert backend.open_challenge(tampered)[1] == "invalid"
+    assert backend.open_challenge("garbage")[1] == "invalid"
+
+    backend.consume_challenge(body)
+    assert backend.open_challenge(token)[1] == "already used"
+
+    original = backend.LIVE_CHALLENGE_TTL
+    try:
+        backend.LIVE_CHALLENGE_TTL = -5
+        stale, _ = backend.issue_challenge()
+    finally:
+        backend.LIVE_CHALLENGE_TTL = original
+    assert backend.open_challenge(stale)[1] == "expired"
+
+
+def test_live_requires_inputs_and_a_valid_challenge(client, faces):
     card = make_id_card(faces["personA.jpg"], UID_1)
-    too_few = [faces["personA.jpg"]] * 3
-    assert verify_live(client, card, too_few).status_code == 422
+    a = faces["personA.jpg"]
+    token, _ = get_challenge(client)
+
+    assert client.post("/api/v1/verify/live", json={}).status_code == 422
+    # too few frames
+    assert verify_live(client, card, [a] * 3, token, [0, 1, 2]).status_code == 422
+    # no / forged token
+    response = client.post("/api/v1/verify/live", json={
+        "document": {"type": "AADHAAR", "file": b64(card)},
+        "biometric": {"frames": [b64(a)] * 12, "frame_steps": STEP_LABELS}})
+    assert response.status_code == 422
+    forged = verify_live(client, card, [a] * 12, "abc.def")
+    assert forged.status_code == 422 and forged.get_json()["challenge_error"] == "invalid"
+
+    # A challenge is good for ONE attempt: the replay is refused.
+    first = verify_live(client, card, [a] * 12, token)
+    assert first.status_code == 200
+    replay = verify_live(client, card, [a] * 12, token)
+    assert replay.status_code == 422
+    assert replay.get_json()["challenge_error"] == "already used"
 
 
 def test_live_static_photo_is_rejected(client, faces):
-    """A single still selfie repeated as 'frames' must fail liveness - no motion
-    and no head turn - which is exactly the held-up-photo attack."""
+    """A still photo repeated as frames never turns, so the challenge fails."""
     reset_database()
     card = make_id_card(faces["personA.jpg"], UID_1)
-    frames = [faces["personA.jpg"]] * 10
-    body = verify_live(client, card, frames).get_json()
-    print(f"    static -> {body['decision']} liveness={body['metrics']['liveness_score']} "
-          f"yaw_range={body['liveness_analysis'].get('head_yaw_range')}")
+    token, _ = get_challenge(client)
+    body = verify_live(client, card, [faces["personA.jpg"]] * 12, token).get_json()
+    print(f"    static -> {body['decision']} liveness={body['metrics']['liveness_score']}")
     assert body["decision"] == "REJECTED"
-    assert any("movement" in i for i in body["reasoning"]["blocking_issues"])
+    assert any("challenge was not completed" in i for i in body["reasoning"]["blocking_issues"])
 
 
 def test_live_different_face_mid_capture_is_rejected(client, faces):
-    """If a second person appears during the burst, liveness must fail."""
     reset_database()
     card = make_id_card(faces["personA.jpg"], UID_1)
     a, b = faces["personA.jpg"], faces["personB.jpg"]
-    frames = [a, a, a, b, b, a, a, b, a, a]
-    body = verify_live(client, card, frames).get_json()
-    print(f"    swap -> {body['decision']} "
-          f"min_cos={body['liveness_analysis'].get('identity_min_cosine')}")
+    token, _ = get_challenge(client)
+    frames = [a, a, a, b, b, a, a, b, a, a, b, a]
+    body = verify_live(client, card, frames, token).get_json()
+    print(f"    swap -> {body['decision']} min_cos={body['liveness_analysis']['identity_min_cosine']}")
     assert body["decision"] == "REJECTED"
     assert any("different face" in i for i in body["reasoning"]["blocking_issues"])
 
 
-def test_live_analysis_passes_on_genuine_head_turn(client, faces):
-    """With a steady single identity, real motion and a genuine yaw sweep, the
-    liveness analysis passes. detect_faces/compute_embedding are stubbed so the
-    yaw and identity are controlled, while real distinct frames drive motion."""
-    rng = np.random.default_rng(5)
-    frames = [b64(rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)) for _ in range(10)]
+def test_live_out_of_order_steps_are_refused(client, faces):
+    card = make_id_card(faces["personA.jpg"], UID_1)
+    token, _ = get_challenge(client)
+    body = verify_live(client, card, [faces["personA.jpg"]] * 12, token,
+                       labels=[3, 3, 3, 2, 2, 2, 1, 1, 1, 0, 0, 0]).get_json()
+    assert body["decision"] == "REJECTED"
+    assert any("out of order" in i for i in body["reasoning"]["blocking_issues"])
 
-    sweep = iter([118, 122, 128, 134, 140, 140, 134, 128, 122, 118])
-    fixed_emb = np.ones(128, dtype=np.float32)
+
+def _analyse_with_yaws(steps, nose_by_step):
+    """Run analyse_live_frames with the face detector stubbed, so the yaw in each
+    frame is controlled. Real distinct frames still drive the motion check."""
+    rng = np.random.default_rng(5)
+    frames = [b64(rng.integers(0, 255, (160, 160, 3), dtype=np.uint8))
+              for _ in STEP_LABELS]
+    noses = iter([nose_by_step[step] for step in STEP_LABELS])
+    emb = np.ones(128, dtype=np.float32)
     real_detect, real_embed = backend.detect_faces, backend.compute_embedding
     try:
         backend.detect_faces = lambda img: (
-            [{"box": (80, 80, 90, 90), "row": _yunet_row(float(next(sweep))),
+            [{"box": (80, 80, 90, 90), "row": _yunet_row(float(next(noses))),
               "confidence": 0.95}], "yunet")
-        backend.compute_embedding = lambda img, face: fixed_emb
-        result = backend.analyse_live_frames(frames)
+        backend.compute_embedding = lambda img, face: emb
+        return backend.analyse_live_frames(frames, STEP_LABELS, steps)
     finally:
         backend.detect_faces, backend.compute_embedding = real_detect, real_embed
 
-    print(f"    genuine -> ok={result['ok']} liveness={result['liveness_score']} "
-          f"yaw_range={result['detail']['head_yaw_range']}")
-    assert result["ok"] is True
-    assert not result["blocking"]
-    assert result["liveness_score"] >= 70
-    assert result["detail"]["head_yaw_range"] >= backend.LIVE_YAW_RANGE_MIN
+
+def test_live_analysis_follows_the_challenge_direction(client, faces):
+    centre, right, left = 130.0, 116.0, 144.0       # nose x: person's right = smaller x
+    steps = ["CENTER", "RIGHT", "CENTER", "LEFT"]
+
+    good = _analyse_with_yaws(steps, {0: centre, 1: right, 2: centre, 3: left})
+    print(f"    correct turns -> ok={good['ok']} score={good['liveness_score']}")
+    assert good["ok"] is True and not good["blocking"]
+    assert good["liveness_score"] >= 80
+    assert all(r["ok"] for r in good["detail"]["step_results"])
+    assert len(good["candidates"]) == 6              # the two CENTER steps
+
+    # The same head movements but the opposite way round must NOT pass.
+    swapped = _analyse_with_yaws(steps, {0: centre, 1: left, 2: centre, 3: right})
+    assert swapped["ok"] is False
+    assert any("challenge was not completed" in b for b in swapped["blocking"])
+
+    # Never leaving the centre fails both turns.
+    still = _analyse_with_yaws(steps, {0: centre, 1: centre, 2: centre, 3: centre})
+    assert still["ok"] is False
+
+    # Not coming back to centre between the turns fails the centre step.
+    no_return = _analyse_with_yaws(steps, {0: centre, 1: right, 2: right, 3: left})
+    assert no_return["ok"] is False
 
 
 def test_live_genuine_capture_is_verified_and_stored(client, faces):
-    """End-to-end /verify/live wiring: a passing liveness burst of the document
-    holder is matched 1:1 and persisted. analyse_live_frames is stubbed to a
-    clean pass so the test is deterministic."""
+    """End-to-end /verify/live wiring with the liveness analysis stubbed to a
+    clean pass: 1:1 match of the centred frames, decision and persistence."""
     reset_database()
     a = faces["personA.jpg"]
     det, _ = backend.detect_faces(a)
     emb = backend.compute_embedding(a, det[0])
+    candidate = {"step": 0, "img": a, "face": det[0], "count": 1, "emb": emb,
+                 "yaw": 0.0, "conf": 0.95}
 
     real_analyse = backend.analyse_live_frames
     try:
-        backend.analyse_live_frames = lambda frames: {
+        backend.analyse_live_frames = lambda frames, labels, steps: {
             "ok": True, "blocking": [], "notes": [], "liveness_score": 92.0,
-            "best_embedding": emb, "best_face_img": a, "best_face": det[0],
-            "best_face_count": 1, "best_quality": {"sharpness_variance": 120.0, "std_dev": 55.0},
-            "detail": {"head_yaw_range": 0.31, "identity_min_cosine": 0.98, "face_ratio": 1.0},
+            "candidates": [candidate] * 4,
+            "detail": {"challenge": steps, "face_ratio": 1.0, "identity_min_cosine": 0.98},
         }
-        card = make_id_card(a, UID_1)
-        response = verify_live(client, card, [a] * 10)
+        token, _ = get_challenge(client)
+        response = verify_live(client, make_id_card(a, UID_1), [a] * 12, token)
     finally:
         backend.analyse_live_frames = real_analyse
 
@@ -669,10 +742,143 @@ def test_live_genuine_capture_is_verified_and_stored(client, faces):
     assert body["verification_mode"] == "live-active-liveness"
     assert body["decision"] in ("APPROVED", "REVIEW")
     assert body["face_verification"]["identity_verified"] is True
-    assert "liveness_analysis" in body
-    # It was persisted and is visible in the officer queue.
+    assert body["face_verification"]["frames_compared"] == 4
+    assert body["document_type_check"]["status"] == "match"
     listed = client.get("/api/v1/submissions").get_json()
-    assert any(s["id"] == body["submission_id"] for s in listed)
+    row = next(s for s in listed if s["id"] == body["submission_id"])
+    assert row["verification_mode"] == "live"
+
+
+def test_live_wrong_person_is_not_verified(client, faces):
+    reset_database()
+    a, b = faces["personA.jpg"], faces["personB.jpg"]
+    det_b, _ = backend.detect_faces(b)
+    candidate = {"step": 0, "img": b, "face": det_b[0], "count": 1,
+                 "emb": backend.compute_embedding(b, det_b[0]), "yaw": 0.0, "conf": 0.95}
+    real_analyse = backend.analyse_live_frames
+    try:
+        backend.analyse_live_frames = lambda frames, labels, steps: {
+            "ok": True, "blocking": [], "notes": [], "liveness_score": 92.0,
+            "candidates": [candidate] * 3, "detail": {"challenge": steps}}
+        token, _ = get_challenge(client)
+        body = verify_live(client, make_id_card(a, UID_1), [b] * 12, token).get_json()
+    finally:
+        backend.analyse_live_frames = real_analyse
+    assert body["face_verification"]["identity_verified"] is False
+    assert body["decision"] != "APPROVED"
+
+
+def test_pose_endpoint(client, faces):
+    reset_rate_limits()
+    ok = client.post("/api/v1/liveness/pose", json={"frame": b64(faces["personA.jpg"])}).get_json()
+    assert ok["face_found"] is True and isinstance(ok["yaw"], float)
+    assert len(ok["box"]) == 4 and all(0 <= v <= 1 for v in ok["box"])
+    blank = np.full((300, 300, 3), 128, dtype=np.uint8)
+    assert client.post("/api/v1/liveness/pose", json={"frame": b64(blank)}).get_json()["face_found"] is False
+    assert client.post("/api/v1/liveness/pose", json={"frame": "nope"}).status_code == 422
+
+
+def test_document_check_catches_the_wrong_kind(client, faces):
+    reset_rate_limits()
+    card = make_id_card(faces["personA.jpg"], UID_1, title="UNIQUE IDENTIFICATION AUTHORITY")
+
+    def check(declared, image=card):
+        return client.post("/api/v1/document/check", json={
+            "document": {"type": declared, "file": b64(image)}}).get_json()
+
+    wrong = check("PASSPORT")
+    print(f"    aadhaar card under PASSPORT -> {wrong['status']} ({wrong['message']})")
+    assert wrong["status"] == "mismatch" and wrong["detected"] == "AADHAAR"
+    assert wrong["face_on_document"] is True
+
+    right = check("AADHAAR")
+    assert right["status"] == "match" and right["evidence"]
+
+    # A photo with no readable text cannot be confirmed either way.
+    photo = faces["personA.jpg"]
+    unknown = check("AADHAAR", photo)
+    assert unknown["status"] == "unconfirmed"
+    assert client.post("/api/v1/document/check", json={"document": {"file": "x"}}).status_code == 422
+
+
+def test_verification_refuses_the_wrong_document_kind(client, faces):
+    reset_database()
+    a = faces["personA.jpg"]
+    aadhaar = make_id_card(a, UID_1, title="UNIQUE IDENTIFICATION AUTHORITY")
+    body = verify(client, aadhaar, a, "PASSPORT").get_json()
+    print(f"    aadhaar uploaded as passport -> {body['decision']}")
+    assert body["decision"] == "REJECTED"
+    assert any("looks like an Aadhaar card" in i for i in body["reasoning"]["blocking_issues"])
+    assert body["document_type_check"]["status"] == "mismatch"
+    # The same card under the right label is not turned away for its type.
+    ok = verify(client, aadhaar, a, "AADHAAR").get_json()
+    assert ok["document_type_check"]["status"] == "match"
+    assert ok["decision"] != "REJECTED"
+
+
+def test_unconfirmed_document_type_is_never_auto_approved(client, faces):
+    assert backend.evaluate_risk(95, 95, 95, [], [], True)[1] == "APPROVED"
+    overall, decision, reason = backend.evaluate_risk(
+        95, 95, 95, [], [], True, document_type_confirmed=False)
+    assert decision == "REVIEW" and "document type" in reason
+
+
+def test_small_face_warning(client, faces):
+    small = [{"box": (0, 0, 40, 50)}]
+    big = [{"box": (0, 0, 200, 220)}]
+    assert len(backend.face_size_warnings(small, big)) == 1
+    assert "photo on the ID is small" in backend.face_size_warnings(small, big)[0]
+    assert len(backend.face_size_warnings(small, small)) == 2
+    assert backend.face_size_warnings(big, big) == []
+
+
+def test_report_documents_the_verification_log(client, faces):
+    reset_database()
+    original = backend.OFFICER_API_KEY
+    try:
+        backend.OFFICER_API_KEY = "report-key"
+        headers = {"X-API-Key": "report-key"}
+        a, b = faces["personA.jpg"], faces["personB.jpg"]
+        verify(client, make_id_card(a, UID_1), a)
+        second = verify(client, make_id_card(a, UID_1), a).get_json()
+        verify(client, make_id_card(b, UID_2), b)
+        client.post(f"/api/v1/submissions/{second['submission_id']}/decision", headers=headers,
+                    json={"officer_id": "OFFICER-07", "decision": "REJECTED",
+                          "notes": "=HYPERLINK(\"http://evil\")"})
+
+        assert client.get("/api/v1/report").status_code == 401
+        assert client.get("/api/v1/report?format=pdf", headers=headers).status_code == 422
+
+        data = client.get("/api/v1/report", headers=headers).get_json()
+        print(f"    total={data['total_verifications']} rulings={data['officer_rulings']} "
+              f"repeat={data['repeat_ids'][0]}")
+        assert data["total_verifications"] == 3
+        assert data["officer_rulings"] == 1
+        assert data["by_mode"] == {"upload": 3}
+        assert data["repeat_ids"][0]["attempts"] == 2          # same ID presented twice
+        assert data["repeat_ids"][0]["masked_id"] == "XXXX-XXXX-7058"
+        assert "rows" not in data
+
+        csv_response = client.get("/api/v1/report?format=csv", headers=headers)
+        assert csv_response.status_code == 200
+        assert csv_response.mimetype == "text/csv"
+        assert "attachment" in csv_response.headers["Content-Disposition"]
+        text_csv = csv_response.get_data(as_text=True)
+        assert text_csv.splitlines()[0].startswith("submission_id,created_at_utc")
+        assert len(text_csv.strip().splitlines()) == 4
+        assert "'=HYPERLINK" in text_csv and ",=HYPERLINK" not in text_csv   # no formula injection
+        assert "9999 4105 7058" not in text_csv and "99994105" not in text_csv
+
+        page = client.get("/api/v1/report?format=html", headers=headers)
+        html_text = page.get_data(as_text=True)
+        assert page.mimetype == "text/html"
+        assert "verification activity report" in html_text
+        assert "XXXX-XXXX-7058" in html_text and "OFFICER-07" in html_text
+        assert "<script" not in html_text.lower()
+        assert "HYPERLINK" not in html_text                     # officer notes are not in the HTML
+        assert "default-src 'none'" in page.headers["Content-Security-Policy"]
+    finally:
+        backend.OFFICER_API_KEY = original
 
 
 # --------------------------------------------------------------------------
@@ -704,11 +910,20 @@ TESTS = [
     test_large_photo_is_scaled_down,
     test_submission_not_found,
     test_live_yaw_proxy_tracks_head_turn,
-    test_live_requires_minimum_frames,
+    test_challenge_is_random_signed_and_single_use,
+    test_live_requires_inputs_and_a_valid_challenge,
     test_live_static_photo_is_rejected,
     test_live_different_face_mid_capture_is_rejected,
-    test_live_analysis_passes_on_genuine_head_turn,
+    test_live_out_of_order_steps_are_refused,
+    test_live_analysis_follows_the_challenge_direction,
     test_live_genuine_capture_is_verified_and_stored,
+    test_live_wrong_person_is_not_verified,
+    test_pose_endpoint,
+    test_document_check_catches_the_wrong_kind,
+    test_verification_refuses_the_wrong_document_kind,
+    test_unconfirmed_document_type_is_never_auto_approved,
+    test_small_face_warning,
+    test_report_documents_the_verification_log,
 ]
 
 
