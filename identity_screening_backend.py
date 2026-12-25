@@ -94,6 +94,14 @@ MIN_FACE_DIMENSION = 100    # px - selfies below this are unusable
 MAX_IMAGE_SIDE = 1600       # px - larger photos are scaled down before analysis
 MIN_STD_DEV = 15.0          # below this the image is blank / solid colour
 
+# Active-liveness (camera head-turn challenge) thresholds
+LIVE_MIN_FRAMES = int(os.getenv("LIVE_MIN_FRAMES", "6"))      # fewest usable frames
+LIVE_MAX_FRAMES = int(os.getenv("LIVE_MAX_FRAMES", "24"))     # cap work per request
+LIVE_FACE_RATIO = float(os.getenv("LIVE_FACE_RATIO", "0.6"))  # frames that must show a face
+LIVE_YAW_RANGE_MIN = float(os.getenv("LIVE_YAW_RANGE_MIN", "0.12"))  # head must turn this much
+LIVE_IDENTITY_MIN = float(os.getenv("LIVE_IDENTITY_MIN", "0.30"))   # same person across frames
+LIVE_MOTION_MIN = float(os.getenv("LIVE_MOTION_MIN", "1.5"))        # frames must not be frozen
+
 # Security
 MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_MB", "12")) * 1024 * 1024
 OFFICER_API_KEY = os.getenv("OFFICER_API_KEY", "").strip()
@@ -883,6 +891,130 @@ def score_liveness(quality_ok, quality, issues, faces, image):
     return round(max(0.0, min(99.0, score)), 2), notes
 
 
+# --------------------------------------------------------------------------
+# Active liveness - a camera "turn your head" challenge
+# --------------------------------------------------------------------------
+
+def yaw_proxy(row):
+    """A yaw (left/right head-turn) estimate from YuNet's 5 landmarks.
+
+    Uses the nose position relative to the midpoint between the eyes, scaled by
+    the inter-eye distance. A flat photo moved in front of the camera keeps this
+    value roughly constant - only a real 3-D head turn shifts the nose relative
+    to the eyes - which is what makes it a (modest) liveness cue. Returns None
+    when the landmarks are missing or degenerate.
+    """
+    if row is None or len(row) < 10:
+        return None
+    rex, rey, lex, ley, nx, ny = (float(row[i]) for i in range(4, 10))
+    inter = abs(lex - rex)
+    if inter < 1e-3:
+        return None
+    return (nx - (rex + lex) / 2.0) / inter
+
+
+def analyse_live_frames(frames_b64):
+    """Score an active-liveness burst of selfie frames from the camera.
+
+    Confirms that across the burst a single face stayed visible, the frames were
+    not frozen, and the head genuinely turned (a 3-D cue a static photo fails),
+    then picks the most frontal frame for the 1:1 document match. Returns a dict
+    the /verify/live route consumes.
+
+    NOTE: this is an *active* liveness heuristic, not a trained anti-spoofing
+    model. It raises the bar against a held-up still photo but a determined
+    attacker moving a photo or replaying video can still defeat it.
+    """
+    imgs = []
+    for frame in frames_b64[:LIVE_MAX_FRAMES]:
+        img = decode_base64_image(frame)
+        if img is not None:
+            imgs.append(img)
+
+    detail = {"frames_received": len(frames_b64), "frames_decoded": len(imgs)}
+    blank = {
+        "ok": False, "blocking": [], "notes": [], "liveness_score": 0.0,
+        "best_embedding": None, "best_face_img": imgs[-1] if imgs else None,
+        "best_face": None, "best_face_count": 0, "best_quality": {}, "detail": detail,
+    }
+    if len(imgs) < LIVE_MIN_FRAMES:
+        blank["blocking"] = ["Liveness: not enough camera frames were captured"]
+        return blank
+
+    grays = [cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (96, 96)) for im in imgs]
+    per = []
+    for i, im in enumerate(imgs):
+        faces, _ = detect_faces(im)
+        if faces and faces[0].get("row") is not None:
+            face = faces[0]
+            per.append({
+                "emb": compute_embedding(im, face),
+                "yaw": yaw_proxy(face["row"]),
+                "conf": face["confidence"] or 0.0,
+                "face": face, "img": im, "count": len(faces),
+            })
+
+    face_ratio = len(per) / len(imgs)
+    detail["frames_with_face"] = len(per)
+    detail["face_ratio"] = round(face_ratio, 2)
+
+    blocking, notes = [], []
+    if len(per) < LIVE_MIN_FRAMES or face_ratio < LIVE_FACE_RATIO:
+        blocking.append("Liveness: a face was not steadily visible during the check")
+
+    motions = [float(np.mean(np.abs(grays[k].astype(np.int16) - grays[k - 1].astype(np.int16))))
+               for k in range(1, len(grays))]
+    median_motion = float(np.median(motions)) if motions else 0.0
+    detail["median_frame_motion"] = round(median_motion, 2)
+
+    ref = max(per, key=lambda p: p["conf"]) if per else None
+    min_cos = 1.0
+    if ref and ref["emb"] is not None:
+        for p in per:
+            if p["emb"] is not None:
+                min_cos = min(min_cos, cosine_similarity(ref["emb"], p["emb"]))
+    detail["identity_min_cosine"] = round(min_cos, 3)
+
+    yaws = [p["yaw"] for p in per if p["yaw"] is not None]
+    yaw_range = (max(yaws) - min(yaws)) if len(yaws) >= 2 else 0.0
+    detail["head_yaw_range"] = round(yaw_range, 3)
+
+    if per and min_cos < LIVE_IDENTITY_MIN:
+        blocking.append("Liveness: a different face appeared during the check")
+    head_turned = yaw_range >= LIVE_YAW_RANGE_MIN and median_motion >= LIVE_MOTION_MIN
+    if per and not head_turned:
+        blocking.append("Liveness: no head movement detected (possible photo or screen replay)")
+
+    frontal = [p for p in per if p["emb"] is not None and p["yaw"] is not None]
+    best = (min(frontal, key=lambda p: (abs(p["yaw"]), -p["conf"]))
+            if frontal else (ref if ref and ref["emb"] is not None else None))
+
+    movement_score = max(0.0, min(1.0, yaw_range / 0.35)) * 100.0
+    consistency_score = max(0.0, min(1.0, (min_cos - 0.2) / 0.4)) * 100.0 if per else 0.0
+    presence_score = face_ratio * 100.0
+    liveness_score = round(
+        0.50 * movement_score + 0.30 * consistency_score + 0.20 * presence_score, 2)
+    if blocking:
+        liveness_score = min(liveness_score, 35.0)
+    detail["components"] = {
+        "movement": round(movement_score, 1),
+        "identity_consistency": round(consistency_score, 1),
+        "face_presence": round(presence_score, 1),
+    }
+
+    best_img = best["img"] if best else imgs[-1]
+    _, best_quality, _ = assess_image_quality(best_img, MIN_FACE_DIMENSION)
+    return {
+        "ok": not blocking, "blocking": blocking, "notes": notes,
+        "liveness_score": liveness_score,
+        "best_embedding": best["emb"] if best else None,
+        "best_face_img": best_img,
+        "best_face": best["face"] if best else None,
+        "best_face_count": best["count"] if best else 0,
+        "best_quality": best_quality, "detail": detail,
+    }
+
+
 UNRESOLVED_RELATIONSHIPS = ("unknown_identity", "other_document_type")
 
 
@@ -941,6 +1073,87 @@ def evaluate_risk(document_score, liveness_score, face_match_score,
     return overall, decision, reason
 
 
+def _persist_screening(*, submission_id, user_id, declared_type, doc_faces,
+                       doc_embedding, selfie_embedding, selfie_face_count,
+                       document_score, liveness_score, face_match_score, face_verified,
+                       ocr, blocking):
+    """Run de-duplication + the risk decision and persist the submission.
+
+    Shared by /verify/identity and /verify/live so both go through exactly one
+    copy of the de-dup, decision and database-write logic. Returns
+    (result_dict, None) on success or (None, flask_error_response) on failure.
+    """
+    db = SessionLocal()
+    try:
+        duplicate_hits = []
+        if not blocking and face_verified:
+            duplicate_hits = find_duplicate_faces(
+                db, selfie_embedding, ocr["detected_id_type"], ocr["masked_id_number"])
+
+        overall, decision, reason = evaluate_risk(
+            document_score, liveness_score, face_match_score, blocking, duplicate_hits,
+            face_verified)
+
+        conflicting = [h for h in duplicate_hits
+                       if h.get("relationship") == "different_identity"]
+        unresolved = [h for h in duplicate_hits
+                      if h.get("relationship") in UNRESOLVED_RELATIONSHIPS]
+        appeal_url = f"{APPEAL_BASE_URL}/{submission_id}"
+
+        db.add(VerificationSubmission(
+            id=submission_id,
+            user_id=user_id,
+            document_type=declared_type,
+            document_score=document_score,
+            liveness_score=liveness_score,
+            face_match_score=face_match_score,
+            ocr_confidence=ocr["ocr_confidence"],
+            overall_risk_score=overall,
+            decision=decision,
+            decision_reason=reason,
+            masked_id_number=ocr["masked_id_number"],
+            detected_id_type=ocr["detected_id_type"],
+            faces_detected_document=len(doc_faces),
+            faces_detected_selfie=selfie_face_count,
+            appeal_url=appeal_url,
+            face_embedding=(
+                np.asarray(selfie_embedding, dtype=np.float32).tobytes()
+                if (selfie_embedding is not None and DEDUP_ACTIVE) else None
+            ),
+            duplicate_of=conflicting[0]["submission_id"] if conflicting else None,
+            duplicate_similarity=conflicting[0]["cosine_similarity"] if conflicting else None,
+        ))
+        db.add(AuditLog(
+            submission_id=submission_id,
+            action=f"VERIFICATION_{decision}",
+            status="COMMITTED",
+            actor="system",
+            detail=reason,
+        ))
+        if conflicting:
+            db.add(AuditLog(
+                submission_id=submission_id,
+                action="DUPLICATE_IDENTITY_FLAGGED",
+                status="ESCALATED",
+                actor="system",
+                detail=(f"Matches {conflicting[0]['submission_id']} at cosine "
+                        f"{conflicting[0]['cosine_similarity']}"),
+            ))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        log.exception("failed to persist submission")
+        return None, (jsonify({"error": f"Could not persist submission: {exc}"}), 500)
+    finally:
+        db.close()
+
+    return {
+        "overall": overall, "decision": decision, "reason": reason,
+        "duplicate_hits": duplicate_hits, "conflicting": conflicting,
+        "unresolved": unresolved, "appeal_url": appeal_url,
+    }, None
+
+
 # --------------------------------------------------------------------------
 # Routes
 # --------------------------------------------------------------------------
@@ -957,6 +1170,7 @@ def health_check():
                 "haar" if not _FACE_CASCADE.empty() else "none"),
             "face_matcher": "sface-embeddings" if _SFACE is not None else "classical-correlation",
             "deep_face_models_loaded": bool(_YUNET is not None and _SFACE is not None),
+            "active_liveness": bool(_YUNET is not None),
             "deduplication": DEDUP_ACTIVE,
             "ocr": tesseract_available(),
             "officer_review": bool(OFFICER_API_KEY),
@@ -1032,73 +1246,22 @@ def verify_identity():
         selfie_ok, selfie_quality, selfie_issues, selfie_faces, selfie_img
     )
 
-    # --- Stage 4: 1:N de-duplication ----------------------------------------
+    # --- Stage 4 + 5: 1:N de-duplication, risk decision, persistence --------
     submission_id = str(uuid.uuid4())
-    db = SessionLocal()
-    try:
-        duplicate_hits = []
-        if not blocking and face_verified:
-            duplicate_hits = find_duplicate_faces(
-                db, selfie_embedding, ocr["detected_id_type"], ocr["masked_id_number"])
-
-        # --- Stage 5: risk decision -----------------------------------------
-        overall, decision, reason = evaluate_risk(
-            document_score, liveness_score, face_match_score, blocking, duplicate_hits,
-            face_verified
-        )
-
-        conflicting = [h for h in duplicate_hits
-                       if h.get("relationship") == "different_identity"]
-        unresolved = [h for h in duplicate_hits
-                      if h.get("relationship") in UNRESOLVED_RELATIONSHIPS]
-        appeal_url = f"{APPEAL_BASE_URL}/{submission_id}"
-
-        db.add(VerificationSubmission(
-            id=submission_id,
-            user_id=payload.get("user_id", "guest"),
-            document_type=declared_type,
-            document_score=document_score,
-            liveness_score=liveness_score,
-            face_match_score=face_match_score,
-            ocr_confidence=ocr["ocr_confidence"],
-            overall_risk_score=overall,
-            decision=decision,
-            decision_reason=reason,
-            masked_id_number=ocr["masked_id_number"],
-            detected_id_type=ocr["detected_id_type"],
-            faces_detected_document=len(doc_faces),
-            faces_detected_selfie=len(selfie_faces),
-            appeal_url=appeal_url,
-            face_embedding=(
-                np.asarray(selfie_embedding, dtype=np.float32).tobytes()
-                if (selfie_embedding is not None and DEDUP_ACTIVE) else None
-            ),
-            duplicate_of=conflicting[0]["submission_id"] if conflicting else None,
-            duplicate_similarity=conflicting[0]["cosine_similarity"] if conflicting else None,
-        ))
-        db.add(AuditLog(
-            submission_id=submission_id,
-            action=f"VERIFICATION_{decision}",
-            status="COMMITTED",
-            actor="system",
-            detail=reason,
-        ))
-        if conflicting:
-            db.add(AuditLog(
-                submission_id=submission_id,
-                action="DUPLICATE_IDENTITY_FLAGGED",
-                status="ESCALATED",
-                actor="system",
-                detail=(f"Matches {conflicting[0]['submission_id']} at cosine "
-                        f"{conflicting[0]['cosine_similarity']}"),
-            ))
-        db.commit()
-    except Exception as exc:
-        db.rollback()
-        log.exception("failed to persist submission")
-        return jsonify({"error": f"Could not persist submission: {exc}"}), 500
-    finally:
-        db.close()
+    persisted, error = _persist_screening(
+        submission_id=submission_id, user_id=payload.get("user_id", "guest"),
+        declared_type=declared_type, doc_faces=doc_faces, doc_embedding=doc_embedding,
+        selfie_embedding=selfie_embedding, selfie_face_count=len(selfie_faces),
+        document_score=document_score, liveness_score=liveness_score,
+        face_match_score=face_match_score, face_verified=face_verified,
+        ocr=ocr, blocking=blocking,
+    )
+    if error:
+        return error
+    overall, decision, reason = persisted["overall"], persisted["decision"], persisted["reason"]
+    duplicate_hits = persisted["duplicate_hits"]
+    conflicting, unresolved = persisted["conflicting"], persisted["unresolved"]
+    appeal_url = persisted["appeal_url"]
 
     passed, failed = [], []
     (passed if not blocking else failed).append("Intake quality gate")
@@ -1150,6 +1313,142 @@ def verify_identity():
             "passed_checks": passed,
             "failed_checks": failed,
             "warnings": doc_issues + selfie_issues + liveness_notes + dedup_warnings,
+            "blocking_issues": blocking,
+        },
+        "appeal_url": appeal_url,
+        "processing_time_ms": elapsed_ms,
+        "timestamp": datetime.datetime.utcnow().isoformat(),
+    }), 200
+
+
+@app.route("/api/v1/verify/live", methods=["POST"])
+@rate_limited(VERIFY_RATE_LIMIT)
+def verify_live():
+    """Real-time verification: an active-liveness camera burst vs. the document.
+
+    Body: {"document": {"type", "file"}, "biometric": {"frames": [dataURL, ...]}}
+    The frames are a short head-turn capture from the browser camera.
+    """
+    started = time.monotonic()
+    payload = request.get_json(silent=True) or {}
+    document = payload.get("document") or {}
+    biometric = payload.get("biometric") or {}
+
+    doc_b64 = document.get("file")
+    frames = biometric.get("frames")
+    if not doc_b64 or not isinstance(frames, list) or len(frames) < LIVE_MIN_FRAMES:
+        return jsonify({"error": (
+            f"A document image and at least {LIVE_MIN_FRAMES} camera frames are required")}), 422
+
+    doc_img = decode_base64_image(doc_b64)
+    if doc_img is None:
+        return jsonify({"error": "Invalid or unreadable document image"}), 422
+
+    declared_type = str(document.get("type", "PASSPORT")).upper()
+
+    # --- Stage 1: active-liveness analysis of the camera burst --------------
+    live = analyse_live_frames(frames)
+    selfie_embedding = live["best_embedding"]
+    selfie_face = live["best_face"]
+    selfie_img = live["best_face_img"]
+    selfie_quality = live["best_quality"]
+
+    # --- Stage 2: document quality + faces ----------------------------------
+    doc_ok, doc_quality, doc_issues = assess_image_quality(doc_img, MIN_DOC_DIMENSION)
+    blocking = list(live["blocking"])
+    for issue in doc_issues:
+        if "blank" in issue or "Resolution too low" in issue:
+            blocking.append(f"Document: {issue}")
+
+    doc_faces, doc_engine = detect_faces(doc_img)
+    if not doc_faces:
+        blocking.append("Document: no photograph detected on the ID")
+    if live["best_face_count"] == 0 and not any("steadily visible" in b for b in blocking):
+        blocking.append("Selfie: no human face detected in the live capture")
+
+    doc_embedding = compute_embedding(doc_img, doc_faces[0]) if doc_faces else None
+
+    # --- Stage 3: 1:1 match (best frontal live frame vs. document) ----------
+    face_match_score, face_breakdown = 0.0, {"method": "not run", "is_deep_model": False}
+    if doc_faces and selfie_face:
+        face_match_score, face_breakdown = match_faces(
+            doc_img, doc_faces[0], selfie_img, selfie_face,
+            doc_embedding, selfie_embedding,
+        )
+    face_verified = face_breakdown.get("identity_verified") is True
+
+    # --- Stage 4: OCR + scores ----------------------------------------------
+    ocr = extract_document_text(doc_img, declared_type)
+    document_score = score_document(doc_ok, doc_quality, doc_issues, ocr)
+    liveness_score = live["liveness_score"]
+
+    # --- Stage 5 + 6: de-dup, decision, persistence -------------------------
+    submission_id = str(uuid.uuid4())
+    persisted, error = _persist_screening(
+        submission_id=submission_id, user_id=payload.get("user_id", "guest"),
+        declared_type=declared_type, doc_faces=doc_faces, doc_embedding=doc_embedding,
+        selfie_embedding=selfie_embedding, selfie_face_count=live["best_face_count"],
+        document_score=document_score, liveness_score=liveness_score,
+        face_match_score=face_match_score, face_verified=face_verified,
+        ocr=ocr, blocking=blocking,
+    )
+    if error:
+        return error
+    overall, decision, reason = persisted["overall"], persisted["decision"], persisted["reason"]
+    duplicate_hits = persisted["duplicate_hits"]
+    conflicting, unresolved = persisted["conflicting"], persisted["unresolved"]
+    appeal_url = persisted["appeal_url"]
+
+    passed, failed = [], []
+    (passed if not blocking else failed).append("Intake quality gate")
+    (passed if face_verified else failed).append("1:1 face verification")
+    (passed if live["ok"] else failed).append("Active liveness (head-turn challenge)")
+    (passed if ocr["id_format_valid"] else failed).append("ID number format validation")
+    (failed if conflicting else passed).append("1:N duplicate-identity screening")
+
+    dedup_warnings = []
+    if unresolved:
+        dedup_warnings.append(
+            f"Face matches {len(unresolved)} earlier submission(s) whose ID number "
+            f"cannot be compared with this one")
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    log.info("live verification %s -> %s (overall %.2f, face %.2f, liveness %.2f, %d ms)",
+             submission_id[:8], decision, overall, face_match_score, liveness_score, elapsed_ms)
+
+    return jsonify({
+        "submission_id": submission_id,
+        "decision": decision,
+        "reason": reason,
+        "verification_mode": "live-active-liveness",
+        "metrics": {
+            "document_authenticity_score": document_score,
+            "liveness_score": liveness_score,
+            "face_match_score": face_match_score,
+            "overall_score": overall,
+        },
+        "liveness_analysis": live["detail"],
+        "face_verification": {
+            "faces_on_document": len(doc_faces),
+            "faces_on_selfie": live["best_face_count"],
+            "detector": doc_engine,
+            "document_face_confidence": doc_faces[0]["confidence"] if doc_faces else None,
+            **face_breakdown,
+        },
+        "duplicate_screening": {
+            "enabled": DEDUP_ACTIVE,
+            "threshold": DEDUP_THRESHOLD,
+            "matches_found": len(duplicate_hits),
+            "conflicting_identity": bool(conflicting),
+            "unresolved_identity": bool(unresolved),
+            "matches": duplicate_hits,
+        },
+        "ocr_data": ocr,
+        "image_quality": {"document": doc_quality, "selfie": selfie_quality},
+        "reasoning": {
+            "passed_checks": passed,
+            "failed_checks": failed,
+            "warnings": doc_issues + live["notes"] + dedup_warnings,
             "blocking_issues": blocking,
         },
         "appeal_url": appeal_url,

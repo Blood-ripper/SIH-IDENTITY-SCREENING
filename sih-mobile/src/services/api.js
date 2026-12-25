@@ -64,6 +64,16 @@ export const verifyIdentity = async (documentBase64, selfieBase64, docType = 'PA
   return response.data;
 };
 
+export const verifyLive = async (documentBase64, frames, docType = 'PASSPORT') => {
+  const response = await apiClient.post(
+    '/api/v1/verify/live',
+    { document: { type: docType, file: documentBase64 }, biometric: { frames } },
+    // Several frames are run through face detection on a possibly cold instance.
+    { timeout: 120000 },
+  );
+  return response.data;
+};
+
 const withKey = (key) => (key ? { 'X-API-Key': key } : {});
 
 export const listSubmissions = async (key, limit = 100) => {

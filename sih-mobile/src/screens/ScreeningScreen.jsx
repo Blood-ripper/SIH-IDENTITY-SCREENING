@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+﻿import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -11,6 +11,7 @@ import {
 import {
   checkHealth,
   verifyIdentity,
+  verifyLive,
   listSubmissions,
   getStats,
   submitDecision,
@@ -57,6 +58,16 @@ export default function ScreeningScreen() {
   const [docType, setDocType] = useState('PASSPORT');
   const [docBase64, setDocBase64] = useState(null);
   const [selfieBase64, setSelfieBase64] = useState(null);
+
+  // Real-time (camera) selfie capture with an active head-turn liveness check.
+  const [selfieMode, setSelfieMode] = useState('upload'); // 'upload' | 'live'
+  const [cameraOn, setCameraOn] = useState(false);
+  const [liveStatus, setLiveStatus] = useState('idle'); // idle|ready|capturing|done|error
+  const [liveProgress, setLiveProgress] = useState(0);
+  const [liveFrames, setLiveFrames] = useState([]);
+  const [livePreview, setLivePreview] = useState(null);
+  const videoElRef = useRef(null);
+  const streamRef = useRef(null);
 
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -158,16 +169,102 @@ export default function ScreeningScreen() {
     }
   };
 
+  // --- live camera -------------------------------------------------------
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setCameraOn(false);
+  }, []);
+
+  // Release the camera if the user navigates away or closes the tab.
+  useEffect(() => stopCamera, [stopCamera]);
+
+  // Switching to the audit tab unmounts the video, so the camera must stop too.
+  useEffect(() => {
+    if (activeTab === 'VERIFY') return;
+    stopCamera();
+    setLiveStatus((s) => (s === 'done' ? s : 'idle'));
+  }, [activeTab, stopCamera]);
+
+  const startCamera = async () => {
+    setError(null);
+    setResult(null);
+    setLiveFrames([]);
+    setLivePreview(null);
+    setLiveProgress(0);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      const v = videoElRef.current;
+      if (v) {
+        v.srcObject = stream;
+        await v.play();
+      }
+      setCameraOn(true);
+      setLiveStatus('ready');
+    } catch {
+      setLiveStatus('error');
+      setError('Camera could not be opened. Allow camera access, or use photo upload instead.');
+    }
+  };
+
+  const captureFrame = (maxWidth = 480) => {
+    const v = videoElRef.current;
+    if (!v || !v.videoWidth) return null;
+    const scale = Math.min(1, maxWidth / v.videoWidth);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(v.videoWidth * scale);
+    canvas.height = Math.round(v.videoHeight * scale);
+    canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.7);
+  };
+
+  const runLivenessCapture = async () => {
+    setLiveStatus('capturing');
+    setError(null);
+    const frames = [];
+    const total = 14;
+    for (let i = 0; i < total; i += 1) {
+      const frame = captureFrame();
+      if (frame) frames.push(frame);
+      setLiveProgress((i + 1) / total);
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 240));
+    }
+    setLivePreview(frames[Math.floor(frames.length / 2)] || null);
+    stopCamera();
+    setLiveFrames(frames);
+    setLiveStatus(frames.length >= 6 ? 'done' : 'error');
+    if (frames.length < 6) setError('Capture failed - please try the live check again.');
+  };
+
   const handleVerification = async () => {
-    if (!docBase64 || !selfieBase64) {
-      setError('Upload both the ID document and the selfie before running a check.');
+    if (!docBase64) {
+      setError('Upload the ID document before running a check.');
+      return;
+    }
+    if (selfieMode === 'live' ? liveFrames.length < 6 : !selfieBase64) {
+      setError(
+        selfieMode === 'live'
+          ? 'Run the live liveness check (turn your head) before verifying.'
+          : 'Upload the selfie before running a check.',
+      );
       return;
     }
     setLoading(true);
     setError(null);
     setResult(null);
     try {
-      setResult(await verifyIdentity(docBase64, selfieBase64, docType));
+      setResult(
+        selfieMode === 'live'
+          ? await verifyLive(docBase64, liveFrames, docType)
+          : await verifyIdentity(docBase64, selfieBase64, docType),
+      );
     } catch (err) {
       setError(
         err?.response?.data?.error || err?.message || 'Verification request failed',
@@ -317,19 +414,99 @@ export default function ScreeningScreen() {
               </View>
 
               <View style={styles.uploadSlot}>
-                <Text style={styles.slotLabel}>Live Selfie</Text>
-                {selfieBase64 ? (
-                  <img src={selfieBase64} alt="Selfie preview" style={styles.previewImage} />
+                <View style={styles.slotHeadRow}>
+                  <Text style={styles.slotLabel}>Live Selfie</Text>
+                  <View style={styles.modeToggle}>
+                    {['upload', 'live'].map((m) => (
+                      <TouchableOpacity
+                        key={m}
+                        style={[styles.modeBtn, selfieMode === m && styles.modeBtnActive]}
+                        onPress={() => {
+                          stopCamera();
+                          setLiveStatus('idle');
+                          setLiveFrames([]);
+                          setLivePreview(null);
+                          setSelfieMode(m);
+                        }}
+                      >
+                        <Text
+                          style={[styles.modeBtnText, selfieMode === m && styles.modeBtnTextActive]}
+                        >
+                          {m === 'upload' ? 'Upload' : 'Live camera'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+
+                {selfieMode === 'upload' ? (
+                  <>
+                    {selfieBase64 ? (
+                      <img src={selfieBase64} alt="Selfie preview" style={styles.previewImage} />
+                    ) : (
+                      <div style={styles.placeholderBox}>No selfie chosen</div>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="user"
+                      style={styles.fileInput}
+                      onChange={(e) => handleFileUpload(e, setSelfieBase64)}
+                    />
+                  </>
                 ) : (
-                  <div style={styles.placeholderBox}>No selfie chosen</div>
+                  <>
+                    <div style={{ ...styles.previewImage, position: 'relative', overflow: 'hidden', background: '#05070F' }}>
+                      <video
+                        ref={videoElRef}
+                        playsInline
+                        muted
+                        style={{
+                          width: '100%', height: '100%', objectFit: 'cover',
+                          transform: 'scaleX(-1)',
+                          display: cameraOn ? 'block' : 'none',
+                        }}
+                      />
+                      {!cameraOn && (livePreview ? (
+                        <img src={livePreview} alt="Captured" style={styles.previewImage} />
+                      ) : (
+                        <div style={styles.placeholderBox}>Camera off</div>
+                      ))}
+                    </div>
+
+                    {liveStatus === 'capturing' && (
+                      <View style={styles.liveBar}>
+                        <View style={[styles.liveBarFill, { width: `${Math.round(liveProgress * 100)}%` }]} />
+                      </View>
+                    )}
+                    <Text style={styles.liveHint}>
+                      {liveStatus === 'capturing'
+                        ? 'Turn your head slowly left, then right...'
+                        : liveStatus === 'done'
+                          ? `Captured ${liveFrames.length} frames. Ready to verify.`
+                          : cameraOn
+                            ? 'Centre your face, then start the check.'
+                            : 'Start the camera for a live liveness check.'}
+                    </Text>
+
+                    {!cameraOn && liveStatus !== 'capturing' && (
+                      <TouchableOpacity style={styles.liveBtn} onPress={startCamera}>
+                        <Text style={styles.liveBtnText}>
+                          {liveStatus === 'done' ? 'Retake' : 'Start camera'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                    {cameraOn && (
+                      <TouchableOpacity
+                        style={styles.liveBtn}
+                        onPress={runLivenessCapture}
+                        disabled={liveStatus === 'capturing'}
+                      >
+                        <Text style={styles.liveBtnText}>Start head-turn check</Text>
+                      </TouchableOpacity>
+                    )}
+                  </>
                 )}
-                <input
-                  type="file"
-                  accept="image/*"
-                  capture="user"
-                  style={styles.fileInput}
-                  onChange={(e) => handleFileUpload(e, setSelfieBase64)}
-                />
               </View>
             </View>
 
@@ -696,6 +873,17 @@ const styles = StyleSheet.create({
   uploadRow: { display: 'flex', flexDirection: 'row', gap: 16, marginBottom: 16, flexWrap: 'wrap' },
   uploadSlot: { flex: 1, minWidth: 220, backgroundColor: '#162544', padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#253966' },
   slotLabel: { color: '#F8FAFC', fontSize: 12, fontWeight: 'bold', marginBottom: 8 },
+  slotHeadRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 6 },
+  modeToggle: { flexDirection: 'row', backgroundColor: '#0B132B', borderRadius: 6, padding: 2, borderWidth: 1, borderColor: '#253966' },
+  modeBtn: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 4 },
+  modeBtnActive: { backgroundColor: '#38BDF8' },
+  modeBtnText: { color: '#94A3B8', fontSize: 10, fontWeight: 'bold' },
+  modeBtnTextActive: { color: '#070E1E' },
+  liveBar: { height: 6, backgroundColor: '#0B132B', borderRadius: 3, overflow: 'hidden', marginBottom: 8 },
+  liveBarFill: { height: 6, backgroundColor: '#38BDF8' },
+  liveHint: { color: '#94A3B8', fontSize: 11, marginBottom: 8, lineHeight: 15 },
+  liveBtn: { backgroundColor: '#38BDF8', borderRadius: 6, paddingVertical: 9, alignItems: 'center' },
+  liveBtnText: { color: '#070E1E', fontSize: 12, fontWeight: 'bold' },
   placeholderBox: { height: 150, backgroundColor: '#0B132B', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748B', fontSize: 12, marginBottom: 10, borderStyle: 'dashed', borderWidth: 1, borderColor: '#253966' },
   previewImage: { width: '100%', height: 150, objectFit: 'contain', borderRadius: 6, marginBottom: 10, backgroundColor: '#0B132B' },
   fileInput: { width: '100%', color: '#94A3B8', fontSize: 11 },

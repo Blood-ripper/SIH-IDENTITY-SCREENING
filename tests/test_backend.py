@@ -551,6 +551,131 @@ def test_submission_not_found(client, faces):
 
 
 # --------------------------------------------------------------------------
+# Active-liveness (real-time camera head-turn) tests
+# --------------------------------------------------------------------------
+
+def verify_live(client, document, frames, doc_type="AADHAAR"):
+    return client.post("/api/v1/verify/live", json={
+        "document": {"type": doc_type, "file": b64(document)},
+        "biometric": {"frames": [b64(f) for f in frames]},
+    })
+
+
+def _yunet_row(nose_x, rex=100.0, lex=160.0):
+    """A minimal YuNet-shaped landmark row (box, 5 landmarks, score)."""
+    return np.array([
+        80, 80, 90, 90,          # box x,y,w,h
+        rex, 120.0,              # right eye
+        lex, 120.0,              # left eye
+        nose_x, 150.0,           # nose
+        110.0, 180.0,            # right mouth
+        150.0, 180.0,            # left mouth
+        0.95,                    # confidence
+    ], dtype=np.float32)
+
+
+def test_live_yaw_proxy_tracks_head_turn(client, faces):
+    # Nose centred between the eyes -> ~0; shifted right/left -> signed values.
+    assert abs(backend.yaw_proxy(_yunet_row(130.0))) < 0.01
+    assert backend.yaw_proxy(_yunet_row(118.0)) < -0.15
+    assert backend.yaw_proxy(_yunet_row(142.0)) > 0.15
+    assert backend.yaw_proxy(_yunet_row(100.0, rex=100.0, lex=100.0)) is None
+
+
+def test_live_requires_minimum_frames(client, faces):
+    card = make_id_card(faces["personA.jpg"], UID_1)
+    too_few = [faces["personA.jpg"]] * 3
+    assert verify_live(client, card, too_few).status_code == 422
+
+
+def test_live_static_photo_is_rejected(client, faces):
+    """A single still selfie repeated as 'frames' must fail liveness - no motion
+    and no head turn - which is exactly the held-up-photo attack."""
+    reset_database()
+    card = make_id_card(faces["personA.jpg"], UID_1)
+    frames = [faces["personA.jpg"]] * 10
+    body = verify_live(client, card, frames).get_json()
+    print(f"    static -> {body['decision']} liveness={body['metrics']['liveness_score']} "
+          f"yaw_range={body['liveness_analysis'].get('head_yaw_range')}")
+    assert body["decision"] == "REJECTED"
+    assert any("movement" in i for i in body["reasoning"]["blocking_issues"])
+
+
+def test_live_different_face_mid_capture_is_rejected(client, faces):
+    """If a second person appears during the burst, liveness must fail."""
+    reset_database()
+    card = make_id_card(faces["personA.jpg"], UID_1)
+    a, b = faces["personA.jpg"], faces["personB.jpg"]
+    frames = [a, a, a, b, b, a, a, b, a, a]
+    body = verify_live(client, card, frames).get_json()
+    print(f"    swap -> {body['decision']} "
+          f"min_cos={body['liveness_analysis'].get('identity_min_cosine')}")
+    assert body["decision"] == "REJECTED"
+    assert any("different face" in i for i in body["reasoning"]["blocking_issues"])
+
+
+def test_live_analysis_passes_on_genuine_head_turn(client, faces):
+    """With a steady single identity, real motion and a genuine yaw sweep, the
+    liveness analysis passes. detect_faces/compute_embedding are stubbed so the
+    yaw and identity are controlled, while real distinct frames drive motion."""
+    rng = np.random.default_rng(5)
+    frames = [b64(rng.integers(0, 255, (200, 200, 3), dtype=np.uint8)) for _ in range(10)]
+
+    sweep = iter([118, 122, 128, 134, 140, 140, 134, 128, 122, 118])
+    fixed_emb = np.ones(128, dtype=np.float32)
+    real_detect, real_embed = backend.detect_faces, backend.compute_embedding
+    try:
+        backend.detect_faces = lambda img: (
+            [{"box": (80, 80, 90, 90), "row": _yunet_row(float(next(sweep))),
+              "confidence": 0.95}], "yunet")
+        backend.compute_embedding = lambda img, face: fixed_emb
+        result = backend.analyse_live_frames(frames)
+    finally:
+        backend.detect_faces, backend.compute_embedding = real_detect, real_embed
+
+    print(f"    genuine -> ok={result['ok']} liveness={result['liveness_score']} "
+          f"yaw_range={result['detail']['head_yaw_range']}")
+    assert result["ok"] is True
+    assert not result["blocking"]
+    assert result["liveness_score"] >= 70
+    assert result["detail"]["head_yaw_range"] >= backend.LIVE_YAW_RANGE_MIN
+
+
+def test_live_genuine_capture_is_verified_and_stored(client, faces):
+    """End-to-end /verify/live wiring: a passing liveness burst of the document
+    holder is matched 1:1 and persisted. analyse_live_frames is stubbed to a
+    clean pass so the test is deterministic."""
+    reset_database()
+    a = faces["personA.jpg"]
+    det, _ = backend.detect_faces(a)
+    emb = backend.compute_embedding(a, det[0])
+
+    real_analyse = backend.analyse_live_frames
+    try:
+        backend.analyse_live_frames = lambda frames: {
+            "ok": True, "blocking": [], "notes": [], "liveness_score": 92.0,
+            "best_embedding": emb, "best_face_img": a, "best_face": det[0],
+            "best_face_count": 1, "best_quality": {"sharpness_variance": 120.0, "std_dev": 55.0},
+            "detail": {"head_yaw_range": 0.31, "identity_min_cosine": 0.98, "face_ratio": 1.0},
+        }
+        card = make_id_card(a, UID_1)
+        response = verify_live(client, card, [a] * 10)
+    finally:
+        backend.analyse_live_frames = real_analyse
+
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    print(f"    live genuine -> {body['decision']} face={body['metrics']['face_match_score']}")
+    assert body["verification_mode"] == "live-active-liveness"
+    assert body["decision"] in ("APPROVED", "REVIEW")
+    assert body["face_verification"]["identity_verified"] is True
+    assert "liveness_analysis" in body
+    # It was persisted and is visible in the officer queue.
+    listed = client.get("/api/v1/submissions").get_json()
+    assert any(s["id"] == body["submission_id"] for s in listed)
+
+
+# --------------------------------------------------------------------------
 # Runner
 # --------------------------------------------------------------------------
 
@@ -578,6 +703,12 @@ TESTS = [
     test_rate_limiting,
     test_large_photo_is_scaled_down,
     test_submission_not_found,
+    test_live_yaw_proxy_tracks_head_turn,
+    test_live_requires_minimum_frames,
+    test_live_static_photo_is_rejected,
+    test_live_different_face_mid_capture_is_rejected,
+    test_live_analysis_passes_on_genuine_head_turn,
+    test_live_genuine_capture_is_verified_and_stored,
 ]
 
 
