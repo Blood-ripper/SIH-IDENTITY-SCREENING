@@ -1,11 +1,36 @@
-﻿venv/
+﻿# Python
+venv/
 .venv/
 __pycache__/
 *.py[cod]
+
+# Local database + audit data. Never commit real screening records.
+*.db
 *.db-journal
+*.sqlite
+*.sqlite3
+data/
+
+# Pre-trained face models (~38 MB). Fetch with: python download_models.py
+ml_models/*.onnx
+
+# Node / frontend build output
 node_modules/
 dist/
 build/
-.DS_Store
+
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# Editors / OS
 .vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local backups
+*_backup.py
+*_backup.db
+*.bak

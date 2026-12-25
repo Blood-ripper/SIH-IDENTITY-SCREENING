@@ -1,13 +1,22 @@
 ﻿import axios from 'axios';
 
-const API_BASE_URL = 'http://127.0.0.1:5000';
+/**
+ * Backend base URL.
+ *
+ * Set VITE_API_BASE_URL at build time to point the deployed frontend at the
+ * deployed backend (e.g. https://sih-identity-api.onrender.com). When it is
+ * not set we fall back to a local backend, which is what `npm run dev` wants.
+ */
+const API_BASE_URL =
+  import.meta.env?.VITE_API_BASE_URL?.replace(/\/+$/, '') || 'http://127.0.0.1:5000';
+
+export const apiBaseUrl = API_BASE_URL;
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 10000,
-  headers: {
-    'Content-Type': 'application/json',
-  },
+  // Face embedding + OCR on a cold-started free-tier instance can take a while.
+  timeout: 60000,
+  headers: { 'Content-Type': 'application/json' },
 });
 
 export const checkHealth = async () => {
@@ -16,21 +25,25 @@ export const checkHealth = async () => {
 };
 
 export const verifyIdentity = async (documentBase64, selfieBase64, docType = 'PASSPORT') => {
-  const payload = {
-    document: {
-      type: docType,
-      file: documentBase64,
-    },
-    biometric: {
-      selfie: selfieBase64,
-    },
-  };
-  const response = await apiClient.post('/api/v1/verify/identity', payload);
+  const response = await apiClient.post('/api/v1/verify/identity', {
+    document: { type: docType, file: documentBase64 },
+    biometric: { selfie: selfieBase64 },
+  });
+  return response.data;
+};
+
+export const listSubmissions = async (limit = 100) => {
+  const response = await apiClient.get('/api/v1/submissions', { params: { limit } });
   return response.data;
 };
 
 export const getSubmissionDetails = async (submissionId) => {
   const response = await apiClient.get(`/api/v1/submissions/${submissionId}`);
+  return response.data;
+};
+
+export const getStats = async () => {
+  const response = await apiClient.get('/api/v1/stats');
   return response.data;
 };
 

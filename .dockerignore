@@ -1,0 +1,15 @@
+# Keep the build context small and secrets out of the image.
+venv/
+__pycache__/
+*.pyc
+*.db
+*.db-journal
+ml_models/
+sih-mobile/
+.git/
+.gitignore
+.env
+.env.*
+*.md
+Dockerfile
+.dockerignore

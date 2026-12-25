@@ -1,15 +1,18 @@
 {
+  "name": "sih-identity-screening-web",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Officer-facing web console for the SIH26188 AI identity & document screening system",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
   "dependencies": {
-    "@expo/metro-runtime": "~4.0.1",
-    "@react-navigation/bottom-tabs": "^7.18.18",
-    "@react-navigation/native": "^7.3.18",
     "axios": "^1.20.0",
-    "expo": "~52.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-native": "^0.87.1",
-    "react-native-safe-area-context": "^5.9.1",
-    "react-native-screens": "^4.27.0",
     "react-native-web": "^0.19.13"
   },
   "devDependencies": {

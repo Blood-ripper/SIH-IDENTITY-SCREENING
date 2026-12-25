@@ -1,0 +1,27 @@
+# Render blueprint for the screening API.
+#
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repository.
+# Render reads this file, builds the Dockerfile and exposes the service.
+#
+# NOTE ON STORAGE: the free plan has an ephemeral filesystem, so the SQLite
+# audit trail is wiped whenever the instance restarts or redeploys. That is
+# fine for a demo. For anything persistent, either attach a Render disk at
+# /app/data (paid) or point DATABASE_URL at a managed Postgres instance.
+
+services:
+  - type: web
+    name: sih-identity-api
+    runtime: docker
+    plan: free
+    region: singapore          # closest Render region to India
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Lock this down to the deployed frontend origin once its URL is known.
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: APPROVE_THRESHOLD
+        value: "85"
+      - key: REVIEW_THRESHOLD
+        value: "70"
