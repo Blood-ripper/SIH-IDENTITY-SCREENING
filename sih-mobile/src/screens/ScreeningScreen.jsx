@@ -29,6 +29,106 @@ const DECISION_COLOURS = {
 
 const MAX_IMAGE_SIDE = 1600;
 
+// --- camera helpers -------------------------------------------------------
+// A PC can expose cameras that look present but are dead: a phone linked through
+// "Link to Windows", a virtual webcam with nothing feeding it. getUserMedia may
+// hang or return black frames for those, so every attempt is time-limited and
+// checked for a real picture, and the next camera is tried automatically.
+const CAMERA_OPEN_TIMEOUT_MS = 8000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const stopStream = (stream) => stream && stream.getTracks().forEach((t) => t.stop());
+
+function withTimeout(promise, ms, onLateValue) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      settled = true;
+      reject(Object.assign(new Error('camera timed out'), { name: 'TimeoutError' }));
+    }, ms);
+    promise.then(
+      (value) => {
+        if (settled) {
+          if (onLateValue) onLateValue(value);   // do not leave a stray camera running
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function openCameraStream(deviceId) {
+  const size = { width: { ideal: 640 }, height: { ideal: 480 } };
+  const video = deviceId
+    ? { deviceId: { exact: deviceId }, ...size }
+    : { facingMode: 'user', ...size };
+  return withTimeout(
+    navigator.mediaDevices.getUserMedia({ video, audio: false }),
+    CAMERA_OPEN_TIMEOUT_MS,
+    stopStream,
+  );
+}
+
+/** True when the video element is showing a real picture, not black. */
+async function showsAPicture(video) {
+  const end = Date.now() + 4000;
+  while (!video.videoWidth && Date.now() < end) await sleep(100);
+  if (!video.videoWidth) return false;
+  await sleep(600);
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 24;
+  const context = canvas.getContext('2d');
+  context.drawImage(video, 0, 0, 32, 24);
+  const pixels = context.getImageData(0, 0, 32, 24).data;
+  let brightest = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    brightest = Math.max(brightest, pixels[i], pixels[i + 1], pixels[i + 2]);
+  }
+  return brightest >= 8;
+}
+
+const PREFERRED_CAMERA = /integrated|built-?in|internal|facetime|front|user|webcam/i;
+const SUSPECT_CAMERA = /phone|link to windows|cross.?device|virtual|obs|droidcam|iriun|epoccam|snap/i;
+
+function cameraRank(device) {
+  if (SUSPECT_CAMERA.test(device.label)) return 2;
+  if (PREFERRED_CAMERA.test(device.label)) return 0;
+  return 1;
+}
+
+async function listCameras() {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+  } catch {
+    return [];
+  }
+}
+
+function cameraErrorMessage(err) {
+  switch (err && err.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Camera permission is blocked. Allow the camera in the address bar, then press Start camera again.';
+    case 'NotFoundError':
+    case 'OverconstrainedError':
+      return 'No camera was found on this device. Use photo upload instead.';
+    case 'NotReadableError':
+      return 'The camera is being used by another app. Close it and try again.';
+    default:
+      return 'No working camera responded. If a phone is linked to this PC as a camera, choose another camera from the list, or use photo upload.';
+  }
+}
+
 /** Shrink a photo in the browser: two phone photos would exceed the API limit. */
 async function readImage(file) {
   const bitmap = await createImageBitmap(file);
@@ -66,6 +166,8 @@ export default function ScreeningScreen() {
   const [liveProgress, setLiveProgress] = useState(0);
   const [liveFrames, setLiveFrames] = useState([]);
   const [livePreview, setLivePreview] = useState(null);
+  const [cameras, setCameras] = useState([]);   // [{id, label}] once permission is granted
+  const [cameraId, setCameraId] = useState('');
   const videoElRef = useRef(null);
   const streamRef = useRef(null);
 
@@ -188,29 +290,85 @@ export default function ScreeningScreen() {
     setLiveStatus((s) => (s === 'done' ? s : 'idle'));
   }, [activeTab, stopCamera]);
 
-  const startCamera = async () => {
+  // Try one camera (a specific device, or the browser default when id is null).
+  // Returns the live stream, or null with the failure recorded in lastCameraError.
+  const lastCameraError = useRef(null);
+  const tryCamera = async (deviceId) => {
+    let stream = null;
+    try {
+      stream = await openCameraStream(deviceId);
+      const video = videoElRef.current;
+      if (!video) throw new Error('video element missing');
+      video.srcObject = stream;
+      await video.play();
+      if (!(await showsAPicture(video))) {
+        throw Object.assign(new Error('camera shows no picture'), { name: 'NoPictureError' });
+      }
+      return stream;
+    } catch (err) {
+      stopStream(stream);
+      lastCameraError.current = err;
+      return null;
+    }
+  };
+
+  const startCamera = async (preferredId = null) => {
+    if (liveStatus === 'starting') return;
+    stopCamera();
     setError(null);
     setResult(null);
     setLiveFrames([]);
     setLivePreview(null);
     setLiveProgress(0);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      const v = videoElRef.current;
-      if (v) {
-        v.srcObject = stream;
-        await v.play();
-      }
-      setCameraOn(true);
-      setLiveStatus('ready');
-    } catch {
+    setLiveStatus('starting');
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setLiveStatus('error');
-      setError('Camera could not be opened. Allow camera access, or use photo upload instead.');
+      setError('This browser cannot open the camera (it needs HTTPS and a recent browser). Use photo upload instead.');
+      return;
     }
+
+    lastCameraError.current = null;
+    let stream = await tryCamera(preferredId);
+
+    // The default camera was dead or not what the person wanted: try the others.
+    if (!stream && !preferredId) {
+      const others = (await listCameras())
+        .map((d, i) => ({ d, i }))
+        .sort((a, b) => cameraRank(a.d) - cameraRank(b.d) || a.i - b.i)
+        .map(({ d }) => d)
+        .slice(0, 4);
+      for (const device of others) {
+        // eslint-disable-next-line no-await-in-loop
+        stream = await tryCamera(device.deviceId);
+        if (stream) break;
+      }
+    }
+
+    // Always refresh the list so the person can pick a camera themselves.
+    const devices = await listCameras();
+    setCameras(devices.map((d, i) => ({ id: d.deviceId, label: d.label || `Camera ${i + 1}` })));
+
+    if (!stream) {
+      setLiveStatus('error');
+      setError(cameraErrorMessage(lastCameraError.current));
+      return;
+    }
+
+    streamRef.current = stream;
+    const track = stream.getVideoTracks()[0];
+    setCameraId((track && track.getSettings().deviceId) || '');
+    if (track) {
+      // e.g. a linked phone going away mid-session
+      track.addEventListener('ended', () => {
+        if (streamRef.current !== stream) return;
+        stopCamera();
+        setLiveStatus('error');
+        setError('The camera disconnected. Choose a camera and start again.');
+      });
+    }
+    setCameraOn(true);
+    setLiveStatus('ready');
   };
 
   const captureFrame = (maxWidth = 480) => {
@@ -480,19 +638,43 @@ export default function ScreeningScreen() {
                       </View>
                     )}
                     <Text style={styles.liveHint}>
-                      {liveStatus === 'capturing'
-                        ? 'Turn your head slowly left, then right...'
-                        : liveStatus === 'done'
-                          ? `Captured ${liveFrames.length} frames. Ready to verify.`
-                          : cameraOn
-                            ? 'Centre your face, then start the check.'
-                            : 'Start the camera for a live liveness check.'}
+                      {liveStatus === 'starting'
+                        ? 'Opening the camera... allow access if your browser asks.'
+                        : liveStatus === 'capturing'
+                          ? 'Turn your head slowly left, then right...'
+                          : liveStatus === 'done'
+                            ? `Captured ${liveFrames.length} frames. Ready to verify.`
+                            : cameraOn
+                              ? 'Centre your face, then start the check.'
+                              : 'Start the camera for a live liveness check.'}
                     </Text>
 
+                    {cameras.length > 1 && liveStatus !== 'capturing' && (
+                      <select
+                        aria-label="Camera"
+                        value={cameraId}
+                        onChange={(e) => startCamera(e.target.value)}
+                        disabled={liveStatus === 'starting'}
+                        style={styles.cameraSelect}
+                      >
+                        {cameras.map((c) => (
+                          <option key={c.id} value={c.id}>{c.label}</option>
+                        ))}
+                      </select>
+                    )}
+
                     {!cameraOn && liveStatus !== 'capturing' && (
-                      <TouchableOpacity style={styles.liveBtn} onPress={startCamera}>
+                      <TouchableOpacity
+                        style={[styles.liveBtn, liveStatus === 'starting' && styles.runButtonDisabled]}
+                        onPress={() => startCamera(cameraId || null)}
+                        disabled={liveStatus === 'starting'}
+                      >
                         <Text style={styles.liveBtnText}>
-                          {liveStatus === 'done' ? 'Retake' : 'Start camera'}
+                          {liveStatus === 'starting'
+                            ? 'Starting camera...'
+                            : liveStatus === 'done'
+                              ? 'Retake'
+                              : 'Start camera'}
                         </Text>
                       </TouchableOpacity>
                     )}
@@ -881,6 +1063,7 @@ const styles = StyleSheet.create({
   modeBtnTextActive: { color: '#070E1E' },
   liveBar: { height: 6, backgroundColor: '#0B132B', borderRadius: 3, overflow: 'hidden', marginBottom: 8 },
   liveBarFill: { height: 6, backgroundColor: '#38BDF8' },
+  cameraSelect: { width: '100%', marginBottom: 8, padding: '7px 8px', backgroundColor: '#0B132B', color: '#F8FAFC', border: '1px solid #253966', borderRadius: 6, fontSize: 11 },
   liveHint: { color: '#94A3B8', fontSize: 11, marginBottom: 8, lineHeight: 15 },
   liveBtn: { backgroundColor: '#38BDF8', borderRadius: 6, paddingVertical: 9, alignItems: 'center' },
   liveBtnText: { color: '#070E1E', fontSize: 12, fontWeight: 'bold' },
