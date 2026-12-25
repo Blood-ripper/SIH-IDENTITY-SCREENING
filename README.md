@@ -265,7 +265,6 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 - [ ] Document-forgery CNN — tamper, splice and reprint detection
 - [ ] Deepfake detection (frequency-domain + transformer)
 - [ ] Vector index (FAISS) for de-duplication; it currently scans the latest 5,000 records
-- [ ] Officer approve / reject buttons in the web console (API only today)
 - [ ] Active liveness challenge-response (blink / head turn)
 - [ ] Role-based officer auth (JWT + MFA) and per-decision SHAP explanations
 - [ ] Postgres + object storage for retained, encrypted evidence

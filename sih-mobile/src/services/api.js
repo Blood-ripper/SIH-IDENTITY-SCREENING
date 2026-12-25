@@ -32,18 +32,27 @@ export const verifyIdentity = async (documentBase64, selfieBase64, docType = 'PA
   return response.data;
 };
 
-export const listSubmissions = async (limit = 100) => {
-  const response = await apiClient.get('/api/v1/submissions', { params: { limit } });
+const withKey = (key) => (key ? { 'X-API-Key': key } : {});
+
+export const listSubmissions = async (key, limit = 100) => {
+  const response = await apiClient.get('/api/v1/submissions', {
+    params: { limit },
+    headers: withKey(key),
+  });
   return response.data;
 };
 
-export const getSubmissionDetails = async (submissionId) => {
-  const response = await apiClient.get(`/api/v1/submissions/${submissionId}`);
+export const submitDecision = async (key, submissionId, { officerId, decision, notes }) => {
+  const response = await apiClient.post(
+    `/api/v1/submissions/${submissionId}/decision`,
+    { officer_id: officerId, decision, notes },
+    { headers: withKey(key) },
+  );
   return response.data;
 };
 
-export const getStats = async () => {
-  const response = await apiClient.get('/api/v1/stats');
+export const getStats = async (key) => {
+  const response = await apiClient.get('/api/v1/stats', { headers: withKey(key) });
   return response.data;
 };
 

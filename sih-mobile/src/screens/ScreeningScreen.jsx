@@ -6,12 +6,14 @@ import {
   TouchableOpacity,
   ScrollView,
   ActivityIndicator,
+  TextInput,
 } from 'react-native';
 import {
   checkHealth,
   verifyIdentity,
   listSubmissions,
   getStats,
+  submitDecision,
   apiBaseUrl,
 } from '../services/api';
 
@@ -22,6 +24,23 @@ const DECISION_COLOURS = {
   REVIEW: '#F59E0B',
   REJECTED: '#EF4444',
 };
+
+const MAX_IMAGE_SIDE = 1600;
+
+/** Shrink a photo in the browser: two phone photos would exceed the API limit. */
+async function readImage(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.92);
+}
 
 export default function ScreeningScreen() {
   const [activeTab, setActiveTab] = useState('VERIFY');
@@ -40,6 +59,13 @@ export default function ScreeningScreen() {
   const [submissions, setSubmissions] = useState([]);
   const [stats, setStats] = useState(null);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState(null);
+
+  // Held in memory only, so closing or reloading the page signs the officer out.
+  const [apiKey, setApiKey] = useState('');
+  const [officerId, setOfficerId] = useState('');
+  const [notes, setNotes] = useState('');
+  const [deciding, setDeciding] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -60,23 +86,61 @@ export default function ScreeningScreen() {
 
   const loadAudit = useCallback(async () => {
     setAuditLoading(true);
+    setAuditError(null);
     try {
-      const [rows, summary] = await Promise.all([listSubmissions(100), getStats()]);
+      const [rows, summary] = await Promise.all([listSubmissions(apiKey), getStats(apiKey)]);
       setSubmissions(rows);
       setStats(summary);
     } catch (err) {
-      setError(err?.message || 'Could not load the audit trail');
+      setSubmissions([]);
+      setStats(null);
+      setAuditError(
+        err?.response?.status === 401
+          ? apiKey
+            ? 'That officer key was not accepted.'
+            : 'Enter the officer key to open the audit log.'
+          : err?.response?.data?.error || err?.message || 'Could not load the audit log',
+      );
     } finally {
       setAuditLoading(false);
     }
-  }, []);
+  }, [apiKey]);
 
-  const handleFileUpload = (event, setter) => {
+  const handleDecision = async (submissionId, decision) => {
+    if (!apiKey || !officerId.trim()) {
+      setAuditError('Enter the officer key and your officer ID before ruling on a case.');
+      return;
+    }
+    setDeciding(submissionId);
+    setAuditError(null);
+    try {
+      await submitDecision(apiKey, submissionId, {
+        officerId: officerId.trim(),
+        decision,
+        notes: notes.trim(),
+      });
+      setNotes('');
+      await loadAudit();
+    } catch (err) {
+      setAuditError(
+        err?.response?.data?.error || err?.message || 'The ruling could not be recorded',
+      );
+    } finally {
+      setDeciding(null);
+    }
+  };
+
+  const handleFileUpload = async (event, setter) => {
     const file = event.target.files && event.target.files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => setter(reader.result);
-    reader.readAsDataURL(file);
+    setError(null);
+    setResult(null);
+    try {
+      setter(await readImage(file));
+    } catch {
+      setter(null);
+      setError('This file could not be read as an image. Use a JPG or PNG photo.');
+    }
   };
 
   const handleVerification = async () => {
@@ -245,8 +309,9 @@ export default function ScreeningScreen() {
               )}
             </TouchableOpacity>
             <Text style={styles.helpText}>
-              The document photo and the selfie are compared face-to-face. Nothing is stored except
-              the scores, the decision and a masked ID reference.
+              The document photo and the selfie are compared face-to-face. The images are not
+              stored. The scores, the decision, a masked ID number and a numeric face signature
+              (used to detect duplicate identities) are.
             </Text>
           </View>
 
@@ -372,17 +437,65 @@ export default function ScreeningScreen() {
             </TouchableOpacity>
           </View>
 
+          {capabilities && !capabilities.officer_review ? (
+            <Text style={[styles.warnHint, { marginTop: 0, marginBottom: 12 }]}>
+              Officer rulings are off, and this log is open to anyone who can reach the API. Set
+              OFFICER_API_KEY on the server to fix both.
+            </Text>
+          ) : (
+            <View style={styles.officerRow}>
+              <TextInput
+                style={styles.input}
+                value={apiKey}
+                onChangeText={setApiKey}
+                onSubmitEditing={loadAudit}
+                placeholder="Officer key"
+                accessibilityLabel="Officer key"
+                placeholderTextColor="#94A3B8"
+                secureTextEntry
+              />
+              <TextInput
+                style={styles.input}
+                value={officerId}
+                onChangeText={setOfficerId}
+                placeholder="Your officer ID"
+                accessibilityLabel="Your officer ID"
+                placeholderTextColor="#94A3B8"
+                maxLength={64}
+              />
+              <TextInput
+                style={[styles.input, { flex: 2 }]}
+                value={notes}
+                onChangeText={setNotes}
+                placeholder="Notes for the next ruling (optional)"
+                accessibilityLabel="Notes for the next ruling"
+                placeholderTextColor="#94A3B8"
+                maxLength={2000}
+              />
+              <TouchableOpacity style={styles.openButton} onPress={loadAudit}>
+                <Text style={styles.runButtonText}>Open log</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {auditError && (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorText}>{auditError}</Text>
+            </View>
+          )}
+
           {stats && (
             <View style={styles.statsRow}>
               <StatBox label="Total" value={stats.total_submissions} />
-              <StatBox label="Approved" value={stats.decisions?.APPROVED ?? 0} colour="#10B981" />
-              <StatBox label="In review" value={stats.decisions?.REVIEW ?? 0} colour="#F59E0B" />
-              <StatBox label="Rejected" value={stats.decisions?.REJECTED ?? 0} colour="#EF4444" />
+              <StatBox label="Approved" value={stats.effective_decisions?.APPROVED ?? 0} colour="#10B981" />
+              <StatBox label="In review" value={stats.effective_decisions?.REVIEW ?? 0} colour="#F59E0B" />
+              <StatBox label="Rejected" value={stats.effective_decisions?.REJECTED ?? 0} colour="#EF4444" />
+              <StatBox label="Duplicates" value={stats.duplicate_identities_flagged} />
               <StatBox label="Avg score" value={stats.average_overall_score} />
             </View>
           )}
 
-          {submissions.length === 0 && !auditLoading ? (
+          {auditError && submissions.length === 0 ? null : submissions.length === 0 && !auditLoading ? (
             <Text style={styles.emptyText}>
               No submissions recorded yet. Run a verification to populate the audit trail.
             </Text>
@@ -399,6 +512,7 @@ export default function ScreeningScreen() {
                     <th style={styles.th}>Overall</th>
                     <th style={styles.th}>Masked ID</th>
                     <th style={styles.th}>Decision</th>
+                    <th style={styles.th}>Officer</th>
                     <th style={styles.th}>Timestamp (UTC)</th>
                   </tr>
                 </thead>
@@ -422,10 +536,38 @@ export default function ScreeningScreen() {
                         style={{
                           ...styles.td,
                           fontWeight: 'bold',
-                          color: DECISION_COLOURS[row.decision] || '#94A3B8',
+                          color: DECISION_COLOURS[row.effective_decision] || '#94A3B8',
                         }}
                       >
-                        {row.decision}
+                        {row.effective_decision}
+                      </td>
+                      <td style={styles.td}>
+                        {row.final_decision ? (
+                          <span title={row.review_notes || undefined}>
+                            {row.reviewed_by} (system: {row.decision})
+                          </span>
+                        ) : row.decision === 'REVIEW' && capabilities?.officer_review ? (
+                          <View style={styles.rulingRow}>
+                            {['APPROVED', 'REJECTED'].map((ruling) => (
+                              <TouchableOpacity
+                                key={ruling}
+                                disabled={deciding !== null}
+                                onPress={() => handleDecision(row.id, ruling)}
+                                style={[
+                                  styles.rulingButton,
+                                  { borderColor: DECISION_COLOURS[ruling] },
+                                  deciding !== null && styles.runButtonDisabled,
+                                ]}
+                              >
+                                <Text style={{ color: DECISION_COLOURS[ruling], fontSize: 11, fontWeight: 'bold' }}>
+                                  {ruling === 'APPROVED' ? 'Approve' : 'Reject'}
+                                </Text>
+                              </TouchableOpacity>
+                            ))}
+                          </View>
+                        ) : (
+                          '-'
+                        )}
                       </td>
                       <td style={{ ...styles.td, color: '#94A3B8' }}>
                         {row.created_at ? String(row.created_at).replace('T', ' ').slice(0, 19) : '-'}
@@ -546,6 +688,12 @@ const styles = StyleSheet.create({
   checkPass: { color: '#10B981', fontSize: 11, marginBottom: 3, fontFamily: 'monospace' },
   checkFail: { color: '#EF4444', fontSize: 11, marginBottom: 3, fontFamily: 'monospace' },
   checkWarn: { color: '#F59E0B', fontSize: 11, marginBottom: 3, fontFamily: 'monospace' },
+
+  officerRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
+  input: { flex: 1, minWidth: 150, backgroundColor: '#0B132B', color: '#F8FAFC', borderWidth: 1, borderColor: '#253966', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8, fontSize: 12 },
+  openButton: { backgroundColor: '#00F5D4', borderRadius: 6, paddingHorizontal: 14, justifyContent: 'center', minHeight: 34 },
+  rulingRow: { flexDirection: 'row', gap: 6 },
+  rulingButton: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 5 },
 
   auditHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   refreshText: { color: '#00F5D4', fontSize: 12, fontWeight: 'bold' },

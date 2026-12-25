@@ -91,6 +91,7 @@ REVIEW_THRESHOLD = float(os.getenv("REVIEW_THRESHOLD", "70"))
 # Quality gates
 MIN_DOC_DIMENSION = 200     # px - documents below this are unusable
 MIN_FACE_DIMENSION = 100    # px - selfies below this are unusable
+MAX_IMAGE_SIDE = 1600       # px - larger photos are scaled down before analysis
 MIN_STD_DEV = 15.0          # below this the image is blank / solid colour
 
 # Security
@@ -422,7 +423,13 @@ def decode_base64_image(base64_str):
             base64_str = base64_str.split(",", 1)[1]
         image_bytes = base64.b64decode(base64_str)
         np_arr = np.frombuffer(image_bytes, np.uint8)
-        return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if image is None:
+            return None
+        scale = MAX_IMAGE_SIDE / max(image.shape[:2])
+        if scale < 1:
+            image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        return image
     except Exception:
         return None
 
@@ -945,7 +952,6 @@ def health_check():
         "service": "identity-screening-api",
         "version": "3.0.0",
         "timestamp": datetime.datetime.utcnow().isoformat(),
-        "database": str(engine.url),
         "capabilities": {
             "face_detector": "yunet" if _YUNET is not None else (
                 "haar" if not _FACE_CASCADE.empty() else "none"),

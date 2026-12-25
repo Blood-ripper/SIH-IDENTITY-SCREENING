@@ -141,6 +141,7 @@ def test_health(client, faces):
     assert caps["deep_face_models_loaded"] is True, \
         "deep face models are not loaded - run python download_models.py"
     assert "max_upload_megabytes" in body["limits"]
+    assert "database" not in body, "/health must not expose the database location"
 
 
 def test_input_validation(client, faces):
@@ -537,6 +538,13 @@ def test_rate_limiting(client, faces):
         reset_rate_limits()
 
 
+def test_large_photo_is_scaled_down(client, faces):
+    big = cv2.resize(faces["personA.jpg"], (4000, 4000))
+    decoded = backend.decode_base64_image(b64(big))
+    assert max(decoded.shape[:2]) == backend.MAX_IMAGE_SIDE
+    assert backend.detect_faces(decoded)[0], "face lost on a large photo"
+
+
 def test_submission_not_found(client, faces):
     reset_rate_limits()
     assert client.get("/api/v1/submissions/no-such-id").status_code == 404
@@ -568,6 +576,7 @@ TESTS = [
     test_stats_reflect_overrides_and_duplicates,
     test_payload_size_limit,
     test_rate_limiting,
+    test_large_photo_is_scaled_down,
     test_submission_not_found,
 ]
 
