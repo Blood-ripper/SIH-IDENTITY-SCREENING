@@ -4,9 +4,9 @@
 # Render reads this file, builds the Dockerfile and exposes the service.
 #
 # NOTE ON STORAGE: the free plan has an ephemeral filesystem, so the SQLite
-# audit trail is wiped whenever the instance restarts or redeploys. That is
-# fine for a demo. For anything persistent, either attach a Render disk at
-# /app/data (paid) or point DATABASE_URL at a managed Postgres instance.
+# audit trail is wiped whenever the instance restarts or redeploys. To keep the
+# log, set DATABASE_URL (below) to a PostgreSQL connection string, e.g. a free
+# Neon or Supabase database. Leave it empty and SQLite is used.
 
 services:
   - type: web
@@ -25,6 +25,14 @@ services:
       # set, the audit log and officer rulings require it as X-API-Key.
       - key: OFFICER_API_KEY
         generateValue: true
+      # One key per officer, "OFFICER-01:key,OFFICER-02:key". Make them with
+      # `python make_officer_keys.py OFFICER-01 OFFICER-02`. Set it in the
+      # dashboard: it is a secret, so it is not stored in this file.
+      - key: OFFICER_KEYS
+        sync: false
+      # PostgreSQL connection string that keeps the audit log across restarts.
+      - key: DATABASE_URL
+        sync: false
       - key: APPROVE_THRESHOLD
         value: "85"
       - key: REVIEW_THRESHOLD

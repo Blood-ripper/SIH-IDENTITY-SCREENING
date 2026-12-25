@@ -19,3 +19,7 @@ Pillow==10.0.0
 # `tesseract` binary (see Dockerfile / README). The service degrades
 # gracefully and reports "ocr": false from /health when it is absent.
 pytesseract==0.3.13
+
+# PostgreSQL driver: lets DATABASE_URL point at a managed Postgres so the
+# audit log survives restarts (free hosts wipe SQLite on every restart).
+psycopg2-binary==2.9.9

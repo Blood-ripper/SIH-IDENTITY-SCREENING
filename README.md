@@ -32,7 +32,7 @@
 | **Activity report** | Printable HTML report and CSV of the verification log: counts per decision, document type, day and ID number, officer rulings | `GET /api/v1/report` |
 | **Risk decision** | Weighted score → APPROVED / REVIEW / REJECTED | Document 40%, face match 35%, liveness 25% |
 | **Officer review** | Officer approves or rejects; the automated result is kept | API-key protected endpoint |
-| **Audit trail** | Submission records + append-only action log | SQLite via SQLAlchemy, UUID-keyed |
+| **Audit trail** | Submission records + append-only action log | SQLAlchemy (SQLite, or PostgreSQL via `DATABASE_URL`), UUID-keyed |
 
 ### Face-verification check
 
@@ -208,19 +208,32 @@ reasons listed in `blocking_issues`, so the refusal is always explainable.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DATABASE_URL` | `sqlite:///identity_screening.db` | Any SQLAlchemy URL (e.g. Postgres) |
+| `DATABASE_URL` | `sqlite:///identity_screening.db` | A PostgreSQL URL (`postgres://...` from Neon, Supabase, Render) keeps the log across restarts. Verified on PostgreSQL 16 |
 | `MODEL_DIR` | `./ml_models` | Where the `.onnx` weights live |
 | `PORT` | `5000` | Listen port |
 | `CORS_ORIGINS` | `*` | Restrict to the frontend origin in production |
 | `APPROVE_THRESHOLD` / `REVIEW_THRESHOLD` | `85` / `70` | Decision bands |
-| `OFFICER_API_KEY` | unset | Enables officer rulings; once set, all `/submissions` and `/stats` calls need it |
+| `OFFICER_KEYS` | unset | One key per officer: `OFFICER-01:key,OFFICER-02:key`. The server reads who is acting from the key, so a ruling cannot be signed in someone else's name. Make keys with `python make_officer_keys.py OFFICER-01 OFFICER-02` |
+| `OFFICER_API_KEY` | unset | A shared key. Alone it behaves as before (officer types an ID). Together with `OFFICER_KEYS` it can only *read* |
 | `PROTECT_READ_ENDPOINTS` | `false` | Refuse reads when no key is configured |
 | `ENABLE_DEDUP` | `true` | `false` stops storing face embeddings |
 | `MAX_CONTENT_MB` | `12` | Largest accepted request |
 | `VERIFY_RATE_LIMIT_PER_MIN` / `READ_RATE_LIMIT_PER_MIN` | `20` / `120` | Per-IP limits |
 | `TRUSTED_PROXY_HOPS` | `0` | Proxies that append to `X-Forwarded-For`. At `0` behind a proxy, all clients share one limit |
 
-> **Without `OFFICER_API_KEY`, anyone who can reach the API can read the audit log.**
+> **Without `OFFICER_KEYS` or `OFFICER_API_KEY`, anyone who can reach the API can read the audit log.**
+
+#### Officer keys
+
+1. `python make_officer_keys.py OFFICER-01 OFFICER-02` prints the `OFFICER_KEYS` line and each officer's own key.
+2. Paste the line into the server environment (Render → Environment). Give each officer **only their key**, privately.
+3. In the page's *Officer Audit Log* tab the officer pastes their key; the page shows *Signed in as OFFICER-01* and
+   fills the ID in itself. `GET /api/v1/officer/whoami` answers that question.
+4. With personal keys in place the shared `OFFICER_API_KEY` can only read: a ruling with it, or with a typed
+   name that is not the key owner's, is refused (403). To revoke an officer, delete their entry and redeploy.
+
+Keys are at least 16 characters; shorter or duplicate entries are skipped and logged. Keys live in the
+server environment, never in git.
 
 ### Tests
 
@@ -245,9 +258,23 @@ docker run -p 5000:5000 sih-identity-api
 **Frontend — any static host.** `cd sih-mobile && npm run build` emits `dist/`.
 Build with `VITE_API_BASE_URL` set to the deployed API.
 
-> ⚠️ **Free-tier storage is ephemeral.** The SQLite audit trail is wiped on
-> restart or redeploy. Acceptable for a demo; for anything retained, attach a
-> persistent disk at `/app/data` or point `DATABASE_URL` at managed Postgres.
+### Keeping the log (PostgreSQL)
+
+Without `DATABASE_URL` the audit trail is a SQLite file, which a free host **wipes on every restart or
+redeploy**. To keep it:
+
+1. Create a free PostgreSQL database (Neon: neon.tech, or Supabase). Copy its connection string
+   (`postgresql://user:password@host/dbname?sslmode=require`).
+2. Render → the service → Environment → set `DATABASE_URL` to that string. Redeploy.
+3. Check `/health`: `"storage": {"engine": "postgresql", "persistent": true, "reachable": true}`, and the
+   report says *PostgreSQL database (kept across restarts and redeploys)*.
+
+Tables are created and older schemas migrated on start-up. If the database is not reachable the server retries
+for about 25 seconds (managed databases wake slowly), then stops with a clear error that does not print the
+password. A full test run against PostgreSQL 16 is done with `TEST_DATABASE_URL=postgresql://... python tests/test_backend.py`.
+
+> Render's own free Postgres is deleted after 30 days; Neon / Supabase free databases are not.
+> The log holds only masked IDs, scores and decisions, never images or raw ID numbers.
 >
 > ⚠️ **Concurrency.** The container runs a single gunicorn worker on purpose:
 > OpenCV DNN nets are not safe to call concurrently, and each extra worker holds
@@ -286,8 +313,9 @@ Build with `VITE_API_BASE_URL` set to the deployed API.
 - [x] Active liveness: head-turn challenge from the live camera (done, heuristic)
 - [x] Active liveness: guided head-turn challenge with a random, signed, one-use sequence (done, heuristic)
 - [ ] More challenge types (blink, smile) and a trained anti-spoofing model
-- [ ] Per-officer credentials (each officer's own key, so the officer ID cannot be typed freely)
-- [ ] A real database (Postgres) so the log survives restarts on free hosting
+- [x] Per-officer keys: the server decides who ruled, the officer ID cannot be typed freely
+- [x] PostgreSQL support so the log survives restarts (set `DATABASE_URL`)
+- [ ] Key rotation without a redeploy, and an officer-management page
 - [ ] Role-based officer auth (JWT + MFA) and per-decision SHAP explanations
 - [ ] Postgres + object storage for retained, encrypted evidence
 

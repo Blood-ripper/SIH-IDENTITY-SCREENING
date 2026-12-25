@@ -18,6 +18,7 @@ import {
   downloadReport,
   listSubmissions,
   getStats,
+  getWhoami,
   submitDecision,
   getApiBaseUrl,
   setApiBaseUrl,
@@ -225,6 +226,8 @@ export default function ScreeningScreen() {
 
   const [serverStatus, setServerStatus] = useState('CHECKING');
   const [capabilities, setCapabilities] = useState(null);
+  const [storageInfo, setStorageInfo] = useState(null);   // where the log is kept
+  const [whoami, setWhoami] = useState(null);               // who the officer key belongs to
 
   // Which backend the page talks to. Editable on the live site and saved in the
   // browser, so one deployed build can be pointed at any API without rebuilding.
@@ -271,10 +274,12 @@ export default function ScreeningScreen() {
   const probeBackend = useCallback(async () => {
     setServerStatus('CHECKING');
     setCapabilities(null);
+    setStorageInfo(null);
     try {
       const health = await checkHealth();
       setServerStatus(health.status === 'healthy' ? 'ONLINE' : 'UNAVAILABLE');
       setCapabilities(health.capabilities || null);
+      setStorageInfo(health.storage || null);
     } catch {
       setServerStatus('OFFLINE');
     }
@@ -316,16 +321,51 @@ export default function ScreeningScreen() {
     }
   }, [apiKey]);
 
+  // Ask the server whose key this is, so the page shows the name instead of
+  // asking the officer to type one (and nobody can sign in another's name).
+  useEffect(() => {
+    if (!apiKey) {
+      setWhoami(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const info = await getWhoami(apiKey);
+        if (cancelled) return;
+        setWhoami(info);
+        if (info.role === 'personal') setOfficerId(info.officer_id);
+      } catch {
+        if (!cancelled) setWhoami(null);
+      }
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [apiKey, apiUrl]);
+
+  const personalKey = whoami?.role === 'personal';
+  const sharedReadOnly = whoami?.role === 'shared' && whoami.can_rule === false;
+
   const handleDecision = async (submissionId, decision) => {
-    if (!apiKey || !officerId.trim()) {
-      setAuditError('Enter the officer key and your officer ID before ruling on a case.');
+    if (!apiKey) {
+      setAuditError('Enter your officer key before ruling on a case.');
+      return;
+    }
+    if (sharedReadOnly) {
+      setAuditError('This is the shared read-only key. Rulings need your own officer key.');
+      return;
+    }
+    if (!personalKey && !officerId.trim()) {
+      setAuditError('Enter your officer ID before ruling on a case.');
       return;
     }
     setDeciding(submissionId);
     setAuditError(null);
     try {
       await submitDecision(apiKey, submissionId, {
-        officerId: officerId.trim(),
+        officerId: personalKey ? whoami.officer_id : officerId.trim(),
         decision,
         notes: notes.trim(),
       });
@@ -1165,10 +1205,11 @@ export default function ScreeningScreen() {
                 secureTextEntry
               />
               <TextInput
-                style={styles.input}
-                value={officerId}
+                style={[styles.input, personalKey && { opacity: 0.7 }]}
+                value={personalKey ? whoami.officer_id : officerId}
                 onChangeText={setOfficerId}
-                placeholder="Your officer ID"
+                editable={!personalKey}
+                placeholder={personalKey ? 'Taken from your key' : 'Your officer ID'}
                 accessibilityLabel="Your officer ID"
                 placeholderTextColor="#94A3B8"
                 maxLength={64}
@@ -1188,10 +1229,34 @@ export default function ScreeningScreen() {
             </View>
           )}
 
-          <Text style={styles.liveHint}>
-            Officer key: set on the server (OFFICER_API_KEY) and given to officers by the
-            administrator. Officer ID: your own staff ID; it is written next to every ruling you make.
-          </Text>
+          {personalKey ? (
+            <Text style={[styles.liveHint, { color: '#10B981' }]}>
+              Signed in as {whoami.officer_id}. Every ruling you make is recorded under this name.
+            </Text>
+          ) : sharedReadOnly ? (
+            <Text style={styles.warnHint}>
+              This is the shared read-only key: you can view the log and download reports, but
+              rulings need your own officer key from the administrator.
+            </Text>
+          ) : (
+            <Text style={styles.liveHint}>
+              Officer key: given to you by the administrator (one key per officer). Your officer
+              ID is then filled in automatically and written next to every ruling you make.
+            </Text>
+          )}
+          {storageInfo && (
+            <Text
+              style={
+                storageInfo.persistent
+                  ? [styles.liveHint, { color: '#10B981' }]
+                  : styles.warnHint
+              }
+            >
+              {storageInfo.persistent
+                ? 'The log is stored in a database and is kept when the server restarts.'
+                : 'This server keeps the log only temporarily: it is lost when the server restarts. Download the report before then, or connect a database.'}
+            </Text>
+          )}
 
           <View style={styles.reportRow}>
             <Text style={styles.reportLabel}>Verification log document</Text>

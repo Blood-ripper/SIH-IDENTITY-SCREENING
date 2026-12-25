@@ -156,6 +156,12 @@ export const downloadReport = async (key, format) => {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 };
 
+/** Who does this key belong to? {role: personal|shared|open, officer_id, can_rule, ...} */
+export const getWhoami = async (key) => {
+  const response = await apiClient.get('/api/v1/officer/whoami', { headers: withKey(key) });
+  return response.data;
+};
+
 export const getStats = async (key) => {
   const response = await apiClient.get('/api/v1/stats', { headers: withKey(key) });
   return response.data;

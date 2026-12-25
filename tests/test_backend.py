@@ -34,8 +34,9 @@ sys.path.insert(0, PROJECT_ROOT)
 
 # Point the backend at a scratch database BEFORE importing it.
 _TMP_DIR = tempfile.mkdtemp(prefix="idscreen-tests-")
-os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(
-    _TMP_DIR, "test.db").replace("\\", "/")
+# TEST_DATABASE_URL runs the whole suite against another database (e.g. PostgreSQL).
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or ("sqlite:///" + os.path.join(
+    _TMP_DIR, "test.db").replace("\\", "/"))
 
 # One thread per tesseract process, so parallel shards do not fight for cores.
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
@@ -141,7 +142,11 @@ def test_health(client, faces):
     assert caps["deep_face_models_loaded"] is True, \
         "deep face models are not loaded - run python download_models.py"
     assert "max_upload_megabytes" in body["limits"]
-    assert "database" not in body, "/health must not expose the database location"
+    assert body["storage"]["reachable"] is True and "persistent" in body["storage"]
+    raw = response.get_data(as_text=True)
+    assert backend.DATABASE_URL not in raw and "://" not in raw, \
+        "/health must not expose where the database is"
+    assert str(backend.engine.url.database or "x") not in raw
 
 
 def test_input_validation(client, faces):
@@ -860,6 +865,113 @@ def test_a_document_is_read_once_and_the_cache_keeps_no_raw_text(client, faces):
         backend._DOC_ANALYSIS_CACHE.clear()
 
 
+def test_officer_keys_are_parsed_strictly(client, faces):
+    parse = backend.parse_officer_keys
+    keys = parse("OFFICER-01:aaaaaaaaaaaaaaaa1, OFFICER-02:bbbbbbbbbbbbbbbb2\nOFFICER-03:cccccccccccccccc3")
+    assert [k[0] for k in keys] == ["OFFICER-01", "OFFICER-02", "OFFICER-03"]
+    assert parse("") == [] and parse(None) == []
+    assert parse("OFF:short") == []                                   # key too short
+    assert parse("bad id:aaaaaaaaaaaaaaaa1") == []                    # space in the ID
+    assert parse("nocolon") == []
+    two = parse("A:aaaaaaaaaaaaaaaa1,A:bbbbbbbbbbbbbbbb2,B:aaaaaaaaaaaaaaaa1")
+    assert two == [("A", "aaaaaaaaaaaaaaaa1")]                        # duplicate ID / key dropped
+    assert parse("A:key-with-colon:aaaaaaaaaaaaaaaa")[0][1] == "key-with-colon:aaaaaaaaaaaaaaaa"
+    print("    bad entries skipped, colons inside a key kept")
+
+
+def test_personal_officer_keys(client, faces):
+    """Each officer has their own key; the server, not the typist, says who ruled."""
+    reset_database()
+    saved = (backend.OFFICER_API_KEY, backend.OFFICER_KEYS)
+    try:
+        backend.OFFICER_API_KEY = "shared-key-for-reading-1"
+        backend.OFFICER_KEYS = [("OFFICER-01", "personal-key-for-officer-one"),
+                                ("OFFICER-02", "personal-key-for-officer-two")]
+        one = {"X-API-Key": "personal-key-for-officer-one"}
+        two = {"X-API-Key": "personal-key-for-officer-two"}
+        shared = {"X-API-Key": "shared-key-for-reading-1"}
+
+        # who am I
+        assert client.get("/api/v1/officer/whoami").status_code == 401
+        assert client.get("/api/v1/officer/whoami", headers={"X-API-Key": "nope"}).status_code == 401
+        me = client.get("/api/v1/officer/whoami", headers=one).get_json()
+        assert me["role"] == "personal" and me["officer_id"] == "OFFICER-01" and me["can_rule"]
+        sh = client.get("/api/v1/officer/whoami", headers=shared).get_json()
+        assert sh["role"] == "shared" and sh["can_rule"] is False
+        # a non-ASCII header must not crash the server
+        assert client.get("/api/v1/officer/whoami",
+                          headers={"X-API-Key": "k\u00e9y"}).status_code == 401
+        assert client.get("/health").get_json()["capabilities"]["personal_officer_keys"] == 2
+
+        def new_case():
+            card = make_id_card(faces["personA.jpg"], UID_1)
+            return verify(client, card, faces["personA.jpg"]).get_json()["submission_id"]
+
+        # both kinds of key can read the log
+        assert client.get("/api/v1/submissions", headers=shared).status_code == 200
+        assert client.get("/api/v1/submissions", headers=one).status_code == 200
+
+        sid = new_case()
+        url = f"/api/v1/submissions/{sid}/decision"
+        # the shared key can no longer rule
+        assert client.post(url, headers=shared, json={
+            "officer_id": "ANYONE", "decision": "APPROVED"}).status_code == 403
+        # signing in somebody else's name is refused
+        assert client.post(url, headers=one, json={
+            "officer_id": "OFFICER-02", "decision": "APPROVED"}).status_code == 403
+        # the typed ID is optional: the key decides
+        ok = client.post(url, headers=one, json={"decision": "REJECTED", "notes": "checked"})
+        assert ok.status_code == 200 and ok.get_json()["reviewed_by"] == "OFFICER-01"
+        # a second ruling, by the other officer, is still refused as already reviewed
+        assert client.post(url, headers=two, json={"decision": "APPROVED"}).status_code == 409
+
+        sid2 = new_case()
+        done = client.post(f"/api/v1/submissions/{sid2}/decision", headers=two,
+                           json={"officer_id": "OFFICER-02", "decision": "APPROVED"})
+        assert done.status_code == 200 and done.get_json()["reviewed_by"] == "OFFICER-02"
+
+        # the audit trail and the report both name the real officer
+        rows = {r["id"]: r for r in client.get("/api/v1/submissions", headers=one).get_json()}
+        assert rows[sid]["reviewed_by"] == "OFFICER-01"
+        data = client.get("/api/v1/report?format=json", headers=one).get_json()
+        assert set(data["rulings_by_officer"]) == {"OFFICER-01", "OFFICER-02"}
+        html_text = client.get("/api/v1/report?format=html", headers=one).get_data(as_text=True)
+        assert "Officer rulings" in html_text and "OFFICER-02" in html_text
+        print(f"    rulings by officer: { {k: v['rulings'] for k, v in data['rulings_by_officer'].items()} }")
+
+        # personal keys alone (no shared key) work too
+        backend.OFFICER_API_KEY = ""
+        assert client.get("/api/v1/submissions", headers=one).status_code == 200
+        assert client.get("/api/v1/submissions", headers=shared).status_code == 401
+        assert client.get("/health").get_json()["capabilities"]["officer_review"] is True
+
+        # shared key only, as before: the officer types an ID
+        backend.OFFICER_KEYS = []
+        backend.OFFICER_API_KEY = "shared-key-for-reading-1"
+        sid3 = new_case()
+        legacy = client.post(f"/api/v1/submissions/{sid3}/decision", headers=shared,
+                             json={"officer_id": "TYPED-ID", "decision": "APPROVED"})
+        assert legacy.status_code == 200 and legacy.get_json()["reviewed_by"] == "TYPED-ID"
+        who = client.get("/api/v1/officer/whoami", headers=shared).get_json()
+        assert who["needs_typed_officer_id"] is True and who["can_rule"] is True
+    finally:
+        backend.OFFICER_API_KEY, backend.OFFICER_KEYS = saved
+
+
+def test_database_url_and_status(client, faces):
+    norm = backend._normalise_database_url
+    assert norm("postgres://u:p@h:5432/d") == "postgresql+psycopg2://u:p@h:5432/d"
+    assert norm("postgresql://u:p@h/d?sslmode=require") == "postgresql+psycopg2://u:p@h/d?sslmode=require"
+    assert norm("postgresql+psycopg2://u:p@h/d") == "postgresql+psycopg2://u:p@h/d"
+    assert norm("sqlite:///x.db") == "sqlite:///x.db"
+    assert norm("  postgres://a@b/c ") == "postgresql+psycopg2://a@b/c"
+    status = backend.database_status()
+    assert status["reachable"] is True
+    assert status["engine"] == ("postgresql" if backend.IS_POSTGRES else "sqlite")
+    assert status["persistent"] is backend.IS_POSTGRES
+    print(f"    database: {status}")
+
+
 def test_unconfirmed_document_type_is_never_auto_approved(client, faces):
     assert backend.evaluate_risk(95, 95, 95, [], [], True)[1] == "APPROVED"
     overall, decision, reason = backend.evaluate_risk(
@@ -966,6 +1078,9 @@ TESTS = [
     test_document_check_catches_the_wrong_kind,
     test_verification_refuses_the_wrong_document_kind,
     test_a_document_is_read_once_and_the_cache_keeps_no_raw_text,
+    test_officer_keys_are_parsed_strictly,
+    test_personal_officer_keys,
+    test_database_url_and_status,
     test_unconfirmed_document_type_is_never_auto_approved,
     test_small_face_warning,
     test_report_documents_the_verification_log,

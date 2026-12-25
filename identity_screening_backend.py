@@ -93,7 +93,21 @@ def _env_flag(name, default=True):
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///identity_screening.db")
+def _normalise_database_url(url):
+    """Hosting dashboards hand out `postgres://...`; SQLAlchemy 2 only knows
+    `postgresql://`, and we want the psycopg2 driver explicitly."""
+    url = (url or "").strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg2://" + url[len(prefix):]
+    return url
+
+
+# An empty DATABASE_URL (a dashboard field left blank) counts as "not set".
+DATABASE_URL = _normalise_database_url(
+    os.getenv("DATABASE_URL") or "sqlite:///identity_screening.db")
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+IS_POSTGRES = DATABASE_URL.startswith("postgresql")
 APPEAL_BASE_URL = os.getenv("APPEAL_BASE_URL", "https://identity.screening.gov/appeal")
 
 # Decision thresholds (overall score out of 100)
@@ -126,7 +140,42 @@ DOCCHECK_RATE_LIMIT = int(os.getenv("DOCCHECK_RATE_LIMIT_PER_MIN", "30"))
 
 # Security
 MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_MB", "12")) * 1024 * 1024
-OFFICER_API_KEY = os.getenv("OFFICER_API_KEY", "").strip()
+OFFICER_API_KEY = os.getenv("OFFICER_API_KEY", "").strip()       # shared key (reads, legacy)
+OFFICER_KEY_MIN_LENGTH = 16
+
+
+def parse_officer_keys(raw):
+    """OFFICER_KEYS="OFFICER-01:key,OFFICER-02:key" -> [(officer_id, key), ...].
+
+    One key per officer, so a ruling is attributed by the server and not by
+    whatever the person typed. Bad entries are skipped with a loud log line."""
+    entries, seen_ids, seen_keys = [], set(), set()
+    for part in re.split(r"[,;\n]", raw or ""):
+        part = part.strip()
+        if not part:
+            continue
+        officer_id, sep, key = part.partition(":")
+        officer_id, key = officer_id.strip(), key.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z0-9._@-]{1,64}", officer_id):
+            logging.getLogger("identity-screening").error(
+                "OFFICER_KEYS: skipped an entry with an unusable officer ID")
+            continue
+        if len(key) < OFFICER_KEY_MIN_LENGTH or not key.isascii():
+            logging.getLogger("identity-screening").error(
+                "OFFICER_KEYS: key for %s is shorter than %d characters (or not plain "
+                "ASCII); skipped", officer_id, OFFICER_KEY_MIN_LENGTH)
+            continue
+        if officer_id in seen_ids or key in seen_keys:
+            logging.getLogger("identity-screening").error(
+                "OFFICER_KEYS: duplicate ID or key for %s; skipped", officer_id)
+            continue
+        seen_ids.add(officer_id)
+        seen_keys.add(key)
+        entries.append((officer_id, key))
+    return entries
+
+
+OFFICER_KEYS = parse_officer_keys(os.getenv("OFFICER_KEYS", ""))
 PROTECT_READS = _env_flag("PROTECT_READ_ENDPOINTS", False)
 VERIFY_RATE_LIMIT = int(os.getenv("VERIFY_RATE_LIMIT_PER_MIN", "20"))
 TRUSTED_PROXY_HOPS = int(os.getenv("TRUSTED_PROXY_HOPS", "0"))
@@ -143,10 +192,21 @@ logging.basicConfig(
 )
 log = logging.getLogger("identity-screening")
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
-)
+if IS_SQLITE:
+    _engine_options = {"connect_args": {"check_same_thread": False}}
+else:
+    # Managed Postgres closes idle connections (and free tiers pause): test a
+    # pooled connection before using it, and do not keep one for long.
+    _engine_options = {
+        "pool_pre_ping": True,
+        "pool_recycle": 280,
+        "pool_size": 5,
+        "max_overflow": 5,
+    }
+    if IS_POSTGRES:
+        _engine_options["connect_args"] = {"connect_timeout": 10}
+
+engine = create_engine(DATABASE_URL, **_engine_options)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -292,6 +352,9 @@ def _ensure_schema():
     inspector = inspect(engine)
     tables = inspector.get_table_names()
 
+    # Column types differ between databases (SQLite has no BYTEA / TIMESTAMP).
+    blob = "BYTEA" if IS_POSTGRES else "BLOB"
+    stamp = "TIMESTAMP" if IS_POSTGRES else "DATETIME"
     additions = {
         "verification_submissions": {
             "face_match_score": "FLOAT",
@@ -301,12 +364,12 @@ def _ensure_schema():
             "verification_mode": "VARCHAR(20)",
             "faces_detected_document": "INTEGER",
             "faces_detected_selfie": "INTEGER",
-            "face_embedding": "BLOB",
+            "face_embedding": blob,
             "duplicate_of": "VARCHAR(36)",
             "duplicate_similarity": "FLOAT",
             "final_decision": "VARCHAR(20)",
             "reviewed_by": "VARCHAR(64)",
-            "reviewed_at": "DATETIME",
+            "reviewed_at": stamp,
             "review_notes": "TEXT",
         },
         "audit_logs": {
@@ -326,7 +389,42 @@ def _ensure_schema():
                     log.info("migrated: added %s.%s", table, column)
 
 
-_ensure_schema()
+def _init_database(attempts=6, delay=4.0):
+    """Create / migrate the tables. A managed database that was asleep needs a
+    few seconds to wake, so retry before giving up (and say why, without
+    printing the password)."""
+    shown = engine.url.render_as_string(hide_password=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            _ensure_schema()
+            log.info("database ready: %s", shown)
+            return
+        except Exception as exc:        # connection refused, DNS, auth, ...
+            if attempt == attempts:
+                log.error("cannot use the database %s: %s", shown, exc)
+                raise
+            log.warning("database not ready (%s), retry %d/%d in %.0fs",
+                        type(exc).__name__, attempt, attempts - 1, delay)
+            time.sleep(delay)
+
+
+_init_database()
+
+
+def database_status():
+    """Where the audit trail lives and whether it can be reached right now."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        reachable = True
+    except Exception:
+        reachable = False
+    return {
+        "engine": "postgresql" if IS_POSTGRES else ("sqlite" if IS_SQLITE else "other"),
+        "persistent": bool(IS_POSTGRES),
+        "reachable": reachable,
+    }
+
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
@@ -390,34 +488,63 @@ def rate_limited(max_per_minute):
     return decorator
 
 
+def officers_configured():
+    return bool(OFFICER_API_KEY or OFFICER_KEYS)
+
+
+def identify_officer(supplied):
+    """Who does this key belong to? -> ("personal", officer_id) | ("shared", None)
+    | None. Every comparison is constant-time and none exits early, so the time
+    taken does not reveal how much of a key was right."""
+    if not supplied:
+        return None
+    candidate = supplied.encode("utf-8", "ignore")
+    matched = None
+    for officer_id, key in OFFICER_KEYS:
+        if hmac.compare_digest(candidate, key.encode("utf-8")):
+            matched = officer_id
+    shared_ok = bool(OFFICER_API_KEY) and hmac.compare_digest(
+        candidate, OFFICER_API_KEY.encode("utf-8", "ignore"))
+    if matched:
+        return "personal", matched
+    if shared_ok:
+        return "shared", None
+    return None
+
+
 def require_officer_key(always):
     """Protect an officer endpoint with the X-API-Key header.
 
-    always=True  -> the endpoint is unusable unless OFFICER_API_KEY is set
+    The key is either one officer's personal key (the server then knows who is
+    acting) or the shared OFFICER_API_KEY (reading only, once personal keys
+    exist).
+
+    always=True  -> the endpoint is unusable unless a key is configured
                     (used for anything that mutates a decision).
-    always=False -> only enforced when OFFICER_API_KEY is configured, so a
+    always=False -> only enforced when a key is configured, so a
                     read-only demo works out of the box.
     """
     def decorator(view):
         @functools.wraps(view)
         def wrapper(*args, **kwargs):
-            if not OFFICER_API_KEY:
+            if not officers_configured():
                 if always:
                     return jsonify({
                         "error": "Officer review is not configured on this deployment",
-                        "detail": "Set the OFFICER_API_KEY environment variable to enable it.",
+                        "detail": "Set OFFICER_KEYS (one key per officer) or OFFICER_API_KEY.",
                     }), 503
                 if not PROTECT_READS:
+                    g.officer_role, g.officer_id = "open", None
                     return view(*args, **kwargs)
                 return jsonify({"error": "Read endpoints are protected but no API key is set"}), 503
 
-            supplied = request.headers.get("X-API-Key", "")
-            # Constant-time comparison: do not leak the key through timing.
-            if not supplied or not hmac.compare_digest(supplied, OFFICER_API_KEY):
+            who = identify_officer(request.headers.get("X-API-Key", ""))
+            if who is None:
                 log.warning("rejected officer request to %s from %s",
                             request.path, _client_ip())
                 return jsonify({"error": "Invalid or missing X-API-Key"}), 401
             g.officer_authenticated = True
+            g.officer_role, g.officer_id = who
             return view(*args, **kwargs)
         return wrapper
     return decorator
@@ -1503,7 +1630,7 @@ def health_check():
     return jsonify({
         "status": "healthy",
         "service": "identity-screening-api",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "timestamp": datetime.datetime.utcnow().isoformat(),
         "capabilities": {
             "face_detector": "yunet" if _YUNET is not None else (
@@ -1513,9 +1640,11 @@ def health_check():
             "active_liveness": bool(_YUNET is not None),
             "deduplication": DEDUP_ACTIVE,
             "ocr": tesseract_available(),
-            "officer_review": bool(OFFICER_API_KEY),
+            "officer_review": officers_configured(),
+            "personal_officer_keys": len(OFFICER_KEYS),
             "opencv_version": cv2.__version__,
         },
+        "storage": database_status(),
         "limits": {
             "max_upload_megabytes": MAX_CONTENT_LENGTH // (1024 * 1024),
             "verify_requests_per_minute": VERIFY_RATE_LIMIT,
@@ -1950,6 +2079,21 @@ def get_submission(submission_id):
         db.close()
 
 
+@app.route("/api/v1/officer/whoami", methods=["GET"])
+@rate_limited(READ_RATE_LIMIT)
+@require_officer_key(always=False)
+def officer_whoami():
+    """Tells the page who the key belongs to, so it can show the name and stop
+    asking the officer to type one."""
+    role = getattr(g, "officer_role", "open")
+    return jsonify({
+        "role": role,                               # personal | shared | open
+        "officer_id": getattr(g, "officer_id", None),
+        "can_rule": role == "personal" or (role == "shared" and not OFFICER_KEYS),
+        "needs_typed_officer_id": role == "shared" and not OFFICER_KEYS,
+    }), 200
+
+
 @app.route("/api/v1/submissions/<submission_id>/decision", methods=["POST"])
 @rate_limited(READ_RATE_LIMIT)
 @require_officer_key(always=True)
@@ -1964,6 +2108,21 @@ def officer_decision(submission_id):
     decision = str(payload.get("decision", "")).upper().strip()
     officer_id = str(payload.get("officer_id", "")).strip()
     notes = str(payload.get("notes", "")).strip()
+
+    if g.officer_role == "personal":
+        # The server knows who this is. A different typed name is refused so
+        # nobody can sign a ruling in someone else's name.
+        if officer_id and officer_id != g.officer_id:
+            return jsonify({
+                "error": f"This key belongs to {g.officer_id}; rulings cannot be made "
+                         f"in the name of {officer_id[:64]}",
+            }), 403
+        officer_id = g.officer_id
+    elif OFFICER_KEYS:
+        return jsonify({
+            "error": "Rulings need your own officer key",
+            "detail": "The shared key can only read. Ask the administrator for a personal key.",
+        }), 403
 
     if decision not in ("APPROVED", "REJECTED"):
         return jsonify({
@@ -2104,12 +2263,27 @@ def _report_data(db):
         values = [getattr(r, attr) for r in rows if getattr(r, attr) is not None]
         return round(sum(values) / len(values), 2) if values else None
 
+    rulings_by_officer = {}
+    for row in rows:
+        if not row.final_decision:
+            continue
+        entry = rulings_by_officer.setdefault(row.reviewed_by or "unknown", {
+            "rulings": 0, "approved": 0, "rejected": 0, "overrides": 0})
+        entry["rulings"] += 1
+        entry[row.final_decision.lower()] += 1
+        if row.final_decision != row.decision:
+            entry["overrides"] += 1
+    rulings_by_officer = dict(sorted(rulings_by_officer.items(),
+                                     key=lambda kv: (-kv[1]["rulings"], kv[0])))
+
     reasons = [(r.decision_reason or "") for r in rows]
     return {
         "generated_at_utc": datetime.datetime.utcnow().isoformat(timespec="seconds"),
-        "service_version": "3.1.0",
-        "storage": ("SQLite file (lost when a free-tier host restarts or redeploys)"
-                    if DATABASE_URL.startswith("sqlite") else "External database"),
+        "service_version": "3.2.0",
+        "storage": ("PostgreSQL database (kept across restarts and redeploys)"
+                    if IS_POSTGRES else
+                    "SQLite file (lost when a free-tier host restarts or redeploys)"
+                    if IS_SQLITE else "External database"),
         "period_start": rows[0].created_at.isoformat(timespec="seconds") if rows and rows[0].created_at else None,
         "period_end": rows[-1].created_at.isoformat(timespec="seconds") if rows and rows[-1].created_at else None,
         "total_verifications": len(rows),
@@ -2118,6 +2292,7 @@ def _report_data(db):
         "by_document_type": tally(lambda r: r.document_type),
         "by_mode": tally(lambda r: r.verification_mode or "unknown"),
         "officer_rulings": sum(1 for r in rows if r.final_decision),
+        "rulings_by_officer": rulings_by_officer,
         "officer_overrides": sum(1 for r in rows if r.final_decision and r.final_decision != r.decision),
         "awaiting_officer": sum(1 for r in rows if r.decision == "REVIEW" and not r.final_decision),
         "duplicate_identities_flagged": sum(1 for r in rows if r.duplicate_of),
@@ -2213,6 +2388,10 @@ and images are not part of this report.</div>
 <h2>Decisions</h2>
 <p>Automated decision (what the system said):</p>{kv(data['automated_decisions'])}
 <p>Effective decision (after officer rulings):</p>{kv(data['effective_decisions'])}
+<h2>Officer rulings</h2>
+{table(['Officer', 'Rulings', 'Approved', 'Rejected', 'Overrode the system'],
+       [(o, v['rulings'], v['approved'], v['rejected'], v['overrides'])
+        for o, v in data['rulings_by_officer'].items()])}
 <h2>By document type</h2>{kv(data['by_document_type'])}
 <h2>By capture mode</h2>{kv(data['by_mode'])}
 <h2>Average scores</h2>{table(['Overall','Document','Liveness','Face match'],
@@ -2258,5 +2437,6 @@ if __name__ == "__main__":
     log.info("  face matcher  : %s", "sface" if _SFACE else "classical")
     log.info("  deduplication : %s", DEDUP_ACTIVE)
     log.info("  ocr           : %s", tesseract_available())
-    log.info("  officer review: %s", bool(OFFICER_API_KEY))
+    log.info("  officer review: %s (%d personal keys)", officers_configured(), len(OFFICER_KEYS))
+    log.info("  database      : %s", database_status())
     app.run(host="0.0.0.0", port=port, debug=bool(os.getenv("FLASK_DEBUG")))
